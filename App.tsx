@@ -89,7 +89,7 @@ const EQUALIZER_KEY = 'soundroom.equalizer.v1';
 const THEME_KEY = 'soundroom.theme.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
-const TRACK_METADATA_VERSION = 3;
+const TRACK_METADATA_VERSION = 5;
 const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MAX_ARTWORK_BYTES = 12 * 1024 * 1024;
@@ -281,6 +281,7 @@ function pickWebAudioFolder(): Promise<ImportAudioAsset[] | null> {
 class ExpoFileReader extends MediaFileReader {
   private file: File | Blob;
   private handle: FileHandle | null = null;
+  private readQueue: Promise<void> = Promise.resolve();
   private chunks: { offset: number; bytes: Uint8Array }[] = [];
 
   constructor(file: unknown) {
@@ -333,8 +334,18 @@ class ExpoFileReader extends MediaFileReader {
         if (this.file instanceof File) {
           const handle = this.handle;
           if (!handle) throw new Error('The audio file handle is closed.');
-          handle.offset = start;
-          bytes = await handle.readBytes(length);
+          const read = this.readQueue.then(async () => {
+            if (this.handle !== handle) {
+              throw new Error('The audio file handle is closed.');
+            }
+            handle.offset = start;
+            return handle.readBytes(length);
+          });
+          this.readQueue = read.then(
+            () => undefined,
+            () => undefined,
+          );
+          bytes = await read;
         } else {
           bytes = new Uint8Array(await this.file.slice(start, end + 1).arrayBuffer());
         }
@@ -998,16 +1009,17 @@ async function saveTrackArtwork(
   const directory = new Directory(Paths.document, ARTWORK_FOLDER);
   directory.create({ intermediates: true, idempotent: true });
   const imageFile = new File(directory, `${trackId}.${extension}`);
-  if (imageFile.exists) return imageFile.uri;
-
-  imageFile.create();
-  cleanupFiles?.push(imageFile);
+  const existedBeforeWrite = imageFile.exists;
+  if (!existedBeforeWrite) {
+    imageFile.create();
+    cleanupFiles?.push(imageFile);
+  }
   try {
     await imageFile.write(bytes);
     return imageFile.uri;
   } catch (error) {
-    if (imageFile.exists) imageFile.delete();
-    if (cleanupFiles) {
+    if (!existedBeforeWrite && imageFile.exists) imageFile.delete();
+    if (!existedBeforeWrite && cleanupFiles) {
       const fileIndex = cleanupFiles.indexOf(imageFile);
       if (fileIndex >= 0) cleanupFiles.splice(fileIndex, 1);
     }
