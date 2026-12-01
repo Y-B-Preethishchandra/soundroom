@@ -76,17 +76,24 @@ import {
   isWebTrackUri,
   loadWebAudio,
   loadWebArtwork,
+  loadWebCustomArtwork,
   removeWebAudio,
+  removeWebCustomArtwork,
+  reconcileWebAudioLibrary,
   saveWebAudio,
   saveWebArtwork,
+  saveWebCustomArtwork,
   webTrackUri,
   webArtworkUri,
+  webCustomArtworkUri,
 } from './webAudioLibrary';
 
 const LIBRARY_KEY = 'soundroom.library.v1';
 const PLAYLISTS_KEY = 'soundroom.playlists.v1';
 const EQUALIZER_KEY = 'soundroom.equalizer.v1';
 const THEME_KEY = 'soundroom.theme.v1';
+const PLAYBACK_SETTINGS_KEY = 'soundroom.playback-settings.v1';
+const PLAYER_THEME_KEY = 'soundroom.player-theme.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
 const TRACK_METADATA_VERSION = 5;
@@ -94,6 +101,12 @@ const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MAX_ARTWORK_BYTES = 12 * 1024 * 1024;
 const ART_COLORS = ['#D6F36A', '#E39C76', '#A99AE8', '#7FC9B9', '#D98CA1'];
+const PLAYER_THEMES = {
+  lime: '#D6F36A',
+  violet: '#A99AE8',
+  sunset: '#E39C76',
+  ocean: '#7FC9B9',
+} as const;
 const DEFAULT_EQUALIZER: EqualizerSettings = {
   enabled: true,
   bands: [0, 0, 0, 0, 0],
@@ -108,6 +121,13 @@ type Track = {
   artist: string;
   uri: string;
   sourceUri?: string;
+  unavailable?: boolean;
+  duration?: number;
+  lyrics?: string;
+  playCount?: number;
+  lastPlayedAt?: number;
+  listeningSeconds?: number;
+  customArtworkUri?: string;
   artworkUri?: string;
   metadata?: Record<string, string>;
   metadataVersion?: number;
@@ -131,6 +151,7 @@ type TrackMetadata = Pick<
   | 'albumArtist'
   | 'composer'
   | 'genre'
+  | 'lyrics'
   | 'metadata'
   | 'metadataVersion'
   | 'metadataLoaded'
@@ -236,6 +257,10 @@ function isAudioFileName(name: string) {
 
 function isAudioAsset(asset: ImportAudioAsset) {
   return asset.mimeType?.toLowerCase().startsWith('audio/') || isAudioFileName(asset.name);
+}
+
+function getTrackArtworkUri(track: Track) {
+  return track.customArtworkUri ?? track.artworkUri;
 }
 
 function pickWebAudioFolder(): Promise<ImportAudioAsset[] | null> {
@@ -371,6 +396,8 @@ class ExpoFileReader extends MediaFileReader {
 
 type BrowseMode =
   | 'songs'
+  | 'recent'
+  | 'mostPlayed'
   | 'albums'
   | 'artists'
   | 'composers'
@@ -378,7 +405,7 @@ type BrowseMode =
   | 'moods'
   | 'themes'
   | 'playlists';
-type CollectionMode = Exclude<BrowseMode, 'songs' | 'playlists'>;
+type CollectionMode = Exclude<BrowseMode, 'songs' | 'recent' | 'mostPlayed' | 'playlists'>;
 type SortMode =
   | 'name'
   | 'artist'
@@ -434,6 +461,8 @@ type DockIconName =
 
 const BROWSE_MODES: { id: BrowseMode; label: string; icon: DockIconName }[] = [
   { id: 'songs', label: 'Songs', icon: 'songs' },
+  { id: 'recent', label: 'Recent', icon: 'genres' },
+  { id: 'mostPlayed', label: 'Most Played', icon: 'genres' },
   { id: 'albums', label: 'Albums', icon: 'albums' },
   { id: 'artists', label: 'Artists', icon: 'artists' },
   { id: 'composers', label: 'Composers', icon: 'composers' },
@@ -818,7 +847,14 @@ function isTrack(value: unknown): value is Track {
     typeof track.fileName === 'string' &&
     typeof track.title === 'string' &&
     typeof track.artist === 'string' &&
+    (track.unavailable === undefined || typeof track.unavailable === 'boolean') &&
     (track.artworkUri === undefined || typeof track.artworkUri === 'string') &&
+    (track.customArtworkUri === undefined || typeof track.customArtworkUri === 'string') &&
+    (track.duration === undefined || typeof track.duration === 'number') &&
+    (track.lyrics === undefined || typeof track.lyrics === 'string') &&
+    (track.playCount === undefined || typeof track.playCount === 'number') &&
+    (track.lastPlayedAt === undefined || typeof track.lastPlayedAt === 'number') &&
+    (track.listeningSeconds === undefined || typeof track.listeningSeconds === 'number') &&
     (track.metadata === undefined ||
       (typeof track.metadata === 'object' &&
         track.metadata !== null &&
@@ -972,6 +1008,7 @@ async function readTrackMetadata(
     albumArtist: metadata['Album artist'] || artist,
     composer: metadata.Composer,
     genre: metadata.Genre,
+    lyrics: metadata.Lyrics,
     artworkUri,
     metadata,
     metadataVersion: TRACK_METADATA_VERSION,
@@ -1436,7 +1473,6 @@ function MusicPlayer() {
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const playlistsRef = useRef<Playlist[]>([]);
-  const playlistPersistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [playlistsReady, setPlaylistsReady] = useState(false);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [playbackQueue, setPlaybackQueue] = useState<Track[]>([]);
@@ -1451,6 +1487,9 @@ function MusicPlayer() {
   const [playlistFormError, setPlaylistFormError] = useState('');
   const [playback, setPlayback] = useState({ currentTime: 0, duration: 0, playing: false });
   const [search, setSearch] = useState('');
+  const [advancedFilter, setAdvancedFilter] = useState<
+    'all' | 'lyrics' | 'favorites' | 'unplayed' | 'ai'
+  >('all');
   const [browseMode, setBrowseMode] = useState<BrowseMode>('songs');
   const [isBrowseMenuOpen, setIsBrowseMenuOpen] = useState(false);
   const [sortMode, setSortMode] = useState<SortMode>('name');
@@ -1482,14 +1521,27 @@ function MusicPlayer() {
   const [equalizerLoaded, setEqualizerLoaded] = useState(false);
   const [isShuffling, setIsShuffling] = useState(false);
   const [isRepeating, setIsRepeating] = useState(false);
+  const [sleepTimerMinutes, setSleepTimerMinutes] = useState(0);
+  const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
+  const [sleepTimerRemainingMinutes, setSleepTimerRemainingMinutes] = useState(0);
+  const [isSleepTimerOpen, setIsSleepTimerOpen] = useState(false);
+  const [gaplessPlayback, setGaplessPlayback] = useState(true);
+  const [crossfadeSeconds, setCrossfadeSeconds] = useState(0);
+  const [playerTheme, setPlayerTheme] = useState<'lime' | 'violet' | 'sunset' | 'ocean'>('lime');
   const [notice, setNotice] = useState('');
   const tracksRef = useRef<Track[]>([]);
-  const libraryPersistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [queueRowOffsets, setQueueRowOffsets] = useState(
     () => new Map<string, Animated.Value>(),
   );
   const handledDropFolderScanRequest = useRef(0);
   const notificationPermissionRequested = useRef(false);
+  const lastRecordedPlayTrackRef = useRef<string | null>(null);
+  const listeningTrackRef = useRef<string | null>(null);
+  const lastListeningPositionRef = useRef(0);
+  const pendingListeningSecondsRef = useRef(new Map<string, number>());
+  const crossfadeTriggeredRef = useRef(false);
+  const crossfadeIncomingRef = useRef(false);
+  const crossfadeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const webObjectUrls = useRef(new Set<string>());
   const notificationActions = useRef({
     play: () => {},
@@ -1514,6 +1566,39 @@ function MusicPlayer() {
     if (Platform.OS !== 'android') return;
 
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (isSleepTimerOpen) {
+        setIsSleepTimerOpen(false);
+        return true;
+      }
+      if (trackOptionsTrack) {
+        setTrackOptionsTrack(null);
+        return true;
+      }
+      if (detailsTrack) {
+        setDetailsTrack(null);
+        return true;
+      }
+      if (playlistTrack) {
+        setPlaylistTrack(null);
+        return true;
+      }
+      if (isPlaylistEditorOpen) {
+        setIsPlaylistEditorOpen(false);
+        return true;
+      }
+      if (isEqualizerOpen) {
+        setIsEqualizerOpen(false);
+        return true;
+      }
+      if (isQueueOpen) {
+        setIsQueueOpen(false);
+        setIsAddingQueueTracks(false);
+        return true;
+      }
+      if (isPlayerOpen) {
+        setIsPlayerOpen(false);
+        return true;
+      }
       if (isBrowseMenuOpen) {
         setIsBrowseMenuOpen(false);
         return true;
@@ -1537,10 +1622,18 @@ function MusicPlayer() {
     return () => subscription.remove();
   }, [
     browseMode,
+    detailsTrack,
+    isSleepTimerOpen,
+    isEqualizerOpen,
     isBrowseMenuOpen,
+    isPlayerOpen,
+    isPlaylistEditorOpen,
+    isQueueOpen,
     isSettingsOpen,
+    playlistTrack,
     selectedGroup,
     selectedPlaylistId,
+    trackOptionsTrack,
   ]);
 
   useEffect(() => {
@@ -1583,21 +1676,22 @@ function MusicPlayer() {
 
   const saveLibrary = useCallback(
     (library: Track[]) =>
-      withMusicStorageLock(() =>
-        AsyncStorage.setItem(
-          LIBRARY_KEY,
-          JSON.stringify(
-            library.map((track) =>
-              Platform.OS === 'web'
-                ? {
-                    ...track,
-                    uri: track.uri.startsWith('blob:') ? webTrackUri(track.id) : track.uri,
-                    artworkUri: track.artworkUri?.startsWith('blob:')
-                      ? webArtworkUri(track.id)
-                      : track.artworkUri,
-                  }
-                : track,
-            ),
+      AsyncStorage.setItem(
+        LIBRARY_KEY,
+        JSON.stringify(
+          library.map((track) =>
+            Platform.OS === 'web'
+              ? {
+                  ...track,
+                  uri: track.uri.startsWith('blob:') ? webTrackUri(track.id) : track.uri,
+                  artworkUri: track.artworkUri?.startsWith('blob:')
+                    ? webArtworkUri(track.id)
+                    : track.artworkUri,
+                  customArtworkUri: track.customArtworkUri?.startsWith('blob:')
+                    ? webCustomArtworkUri(track.id)
+                    : track.customArtworkUri,
+                }
+              : track,
           ),
         ),
       ),
@@ -1606,9 +1700,7 @@ function MusicPlayer() {
 
   const updateLibrary = useCallback(
     (update: (currentTracks: Track[]) => Track[]) => {
-      const persist = libraryPersistenceQueueRef.current
-        .catch(() => undefined)
-        .then(async () => {
+      const persist = withMusicStorageLock(async () => {
           const currentTracks = tracksRef.current;
           const updatedTracks = update(currentTracks);
           if (updatedTracks === currentTracks) return currentTracks;
@@ -1617,10 +1709,6 @@ function MusicPlayer() {
           setTracks(updatedTracks);
           return updatedTracks;
         });
-      libraryPersistenceQueueRef.current = persist.then(
-        () => undefined,
-        () => undefined,
-      );
       return persist;
     },
     [saveLibrary],
@@ -1640,24 +1728,19 @@ function MusicPlayer() {
 
   const savePlaylists = useCallback(
     (nextPlaylists: Playlist[]) =>
-      withMusicStorageLock(() =>
-        AsyncStorage.setItem(PLAYLISTS_KEY, JSON.stringify(nextPlaylists)),
-      ),
+      AsyncStorage.setItem(PLAYLISTS_KEY, JSON.stringify(nextPlaylists)),
     [],
   );
 
   const updatePlaylists = useCallback(
     (update: (currentPlaylists: Playlist[]) => Playlist[]) => {
-      const save = playlistPersistenceQueueRef.current
-        .catch(() => undefined)
-        .then(async () => {
+      const save = withMusicStorageLock(async () => {
           const updatedPlaylists = update(playlistsRef.current);
           if (updatedPlaylists === playlistsRef.current) return;
           await savePlaylists(updatedPlaylists);
           playlistsRef.current = updatedPlaylists;
           setPlaylists(updatedPlaylists);
         });
-      playlistPersistenceQueueRef.current = save;
       return save;
     },
     [savePlaylists],
@@ -1735,7 +1818,76 @@ function MusicPlayer() {
 
   useEffect(() => {
     let active = true;
-    const load = playlistPersistenceQueueRef.current.then(async () => {
+    void Promise.all([
+      AsyncStorage.getItem(PLAYBACK_SETTINGS_KEY),
+      AsyncStorage.getItem(PLAYER_THEME_KEY),
+    ])
+      .then(([savedSettings, savedTheme]) => {
+        if (!active) return;
+        if (savedSettings) {
+          const parsed: unknown = JSON.parse(savedSettings);
+          if (typeof parsed === 'object' && parsed !== null) {
+            const settings = parsed as Record<string, unknown>;
+            if (typeof settings.gaplessPlayback === 'boolean') setGaplessPlayback(settings.gaplessPlayback);
+            if (typeof settings.crossfadeSeconds === 'number') {
+              setCrossfadeSeconds([0, 3, 6, 9].includes(settings.crossfadeSeconds)
+                ? settings.crossfadeSeconds
+                : 0);
+            }
+          }
+        }
+        if (savedTheme === 'lime' || savedTheme === 'violet' || savedTheme === 'sunset' || savedTheme === 'ocean') {
+          setPlayerTheme(savedTheme);
+        }
+      })
+      .catch((error: unknown) => {
+        if (active) setNotice(`Could not load playback preferences: ${errorMessage(error)}`);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    void AsyncStorage.setItem(
+      PLAYBACK_SETTINGS_KEY,
+      JSON.stringify({ gaplessPlayback, crossfadeSeconds }),
+    ).catch((error: unknown) => {
+      setNotice(`Could not save playback preferences: ${errorMessage(error)}`);
+    });
+  }, [crossfadeSeconds, gaplessPlayback]);
+
+  useEffect(() => {
+    void AsyncStorage.setItem(PLAYER_THEME_KEY, playerTheme).catch((error: unknown) => {
+      setNotice(`Could not save player theme: ${errorMessage(error)}`);
+    });
+  }, [playerTheme]);
+
+  useEffect(() => {
+    if (sleepTimerEndsAt === null) return;
+    const remainingTimer = setInterval(() => {
+      setSleepTimerRemainingMinutes(
+        Math.max(1, Math.ceil((sleepTimerEndsAt - Date.now()) / 60_000)),
+      );
+    }, 30_000);
+    const timeout = setTimeout(() => {
+      audioRef.current?.pause();
+      setPlayback((status) => ({ ...status, playing: false }));
+      setSleepTimerEndsAt(null);
+      setSleepTimerMinutes(0);
+      setSleepTimerRemainingMinutes(0);
+      void PlaybackNotificationManager.hide().catch(() => undefined);
+      setNotice('Sleep timer stopped playback.');
+    }, Math.max(0, sleepTimerEndsAt - Date.now()));
+    return () => {
+      clearInterval(remainingTimer);
+      clearTimeout(timeout);
+    };
+  }, [sleepTimerEndsAt]);
+
+  useEffect(() => {
+    let active = true;
+    const load = withMusicStorageLock(async () => {
       const saved = await AsyncStorage.getItem(PLAYLISTS_KEY);
       if (!saved) return;
       const parsed: unknown = JSON.parse(saved);
@@ -1748,7 +1900,6 @@ function MusicPlayer() {
         setPlaylists(loadedPlaylists);
       }
     });
-    playlistPersistenceQueueRef.current = load.catch(() => undefined);
     void load
       .catch((error: unknown) => {
         if (active) setNotice(`Could not load playlists: ${errorMessage(error)}`);
@@ -1771,8 +1922,17 @@ function MusicPlayer() {
 
   const visibleTracks = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    if (!query) return tracks;
-    return tracks.filter(
+    let playableTracks = tracks.filter((track) => track.unavailable !== true);
+    if (advancedFilter === 'lyrics') {
+      playableTracks = playableTracks.filter(
+        (track) => Boolean(track.lyrics || track.metadata?.Lyrics),
+      );
+    }
+    if (advancedFilter === 'favorites') playableTracks = playableTracks.filter((track) => (track.playCount ?? 0) >= 3);
+    if (advancedFilter === 'unplayed') playableTracks = playableTracks.filter((track) => (track.playCount ?? 0) === 0);
+    if (advancedFilter === 'ai') playableTracks = playableTracks.filter((track) => (track.aiTags?.length ?? 0) > 0);
+    if (!query) return playableTracks;
+    return playableTracks.filter(
       (track) =>
         track.title.toLocaleLowerCase().includes(query) ||
         track.artist.toLocaleLowerCase().includes(query) ||
@@ -1788,7 +1948,7 @@ function MusicPlayer() {
           `${field} ${value}`.toLocaleLowerCase().includes(query),
         ),
     );
-  }, [search, tracks]);
+  }, [advancedFilter, search, tracks]);
 
   const tracksById = useMemo(
     () => new Map(tracks.map((track) => [track.id, track])),
@@ -1796,7 +1956,7 @@ function MusicPlayer() {
   );
 
   const unsortedGroups = useMemo(() => {
-    if (browseMode === 'songs' || browseMode === 'playlists') return [];
+    if (browseMode === 'songs' || browseMode === 'recent' || browseMode === 'mostPlayed' || browseMode === 'playlists') return [];
 
     const groups = new Map<string, LibraryGroup>();
     for (const track of visibleTracks) {
@@ -1808,7 +1968,7 @@ function MusicPlayer() {
         existing.tracks.push(track);
         existing.newestAddedAt = Math.max(existing.newestAddedAt, track.addedAt);
         existing.oldestAddedAt = Math.min(existing.oldestAddedAt, track.addedAt);
-        if (!existing.artworkUri && track.artworkUri) existing.artworkUri = track.artworkUri;
+        if (!existing.artworkUri) existing.artworkUri = getTrackArtworkUri(track);
       } else {
         groups.set(details.id, {
           ...details,
@@ -1817,7 +1977,7 @@ function MusicPlayer() {
           newestAddedAt: track.addedAt,
           oldestAddedAt: track.addedAt,
           metadata: track.metadata ?? {},
-          artworkUri: track.artworkUri,
+          artworkUri: getTrackArtworkUri(track),
         });
       }
     }
@@ -1844,9 +2004,25 @@ function MusicPlayer() {
   );
 
   const listingGroups =
-    browseMode !== 'songs' && browseMode !== 'playlists' && selectedGroup === null;
+    browseMode !== 'songs' &&
+    browseMode !== 'recent' &&
+    browseMode !== 'mostPlayed' &&
+    browseMode !== 'playlists' &&
+    selectedGroup === null;
   const tracksForList = useMemo(
     () => {
+      if (browseMode === 'recent') {
+        return [...visibleTracks].sort(
+          (first, second) => (second.lastPlayedAt ?? 0) - (first.lastPlayedAt ?? 0),
+        ).filter((track) => (track.lastPlayedAt ?? 0) > 0);
+      }
+      if (browseMode === 'mostPlayed') {
+        return [...visibleTracks].sort(
+          (first, second) =>
+            (second.playCount ?? 0) - (first.playCount ?? 0) ||
+            (second.lastPlayedAt ?? 0) - (first.lastPlayedAt ?? 0),
+        ).filter((track) => (track.playCount ?? 0) > 0);
+      }
       if (selectedPlaylistId !== null) {
         const playlist = playlists.find((item) => item.id === selectedPlaylistId);
         if (!playlist) return [];
@@ -1864,6 +2040,18 @@ function MusicPlayer() {
     [browseMode, playlists, selectedGroup, selectedPlaylistId, visibleTracks],
   );
   const sortedTracks = useMemo(() => {
+    if (browseMode === 'recent') {
+      return [...tracksForList].sort(
+        (first, second) => (second.lastPlayedAt ?? 0) - (first.lastPlayedAt ?? 0),
+      );
+    }
+    if (browseMode === 'mostPlayed') {
+      return [...tracksForList].sort(
+        (first, second) =>
+          (second.playCount ?? 0) - (first.playCount ?? 0) ||
+          (second.lastPlayedAt ?? 0) - (first.lastPlayedAt ?? 0),
+      );
+    }
     return tracksForList
       .map((track) => ({
         track,
@@ -1878,7 +2066,7 @@ function MusicPlayer() {
         return comparison * (sortDirection === 'ascending' ? 1 : -1);
       })
       .map(({ track }) => track);
-  }, [sortDirection, sortMode, tracksForList]);
+  }, [browseMode, sortDirection, sortMode, tracksForList]);
   const selectedPlaylist = playlists.find((playlist) => playlist.id === selectedPlaylistId) ?? null;
   const listingPlaylists = browseMode === 'playlists' && selectedPlaylist === null;
   const aiAnalyzedCount = tracks.filter(
@@ -1949,7 +2137,7 @@ function MusicPlayer() {
         );
       }
     },
-    [updateLibrary, updatePlaylists],
+    [setNotice, updateLibrary, updatePlaylists],
   );
 
   useEffect(() => {
@@ -1993,10 +2181,18 @@ function MusicPlayer() {
             const artworkBlob = await loadWebArtwork(track.id);
             artworkUri = artworkBlob ? makeWebObjectUrl(artworkBlob) : undefined;
           }
+          let customArtworkUri = track.customArtworkUri;
+          if (Platform.OS === 'web' && track.customArtworkUri === webCustomArtworkUri(track.id)) {
+            const customArtworkBlob = await loadWebCustomArtwork(track.id);
+            customArtworkUri = customArtworkBlob ? makeWebObjectUrl(customArtworkBlob) : undefined;
+          }
           const playableTrack = {
             ...track,
+            unavailable: false,
             uri: Platform.OS === 'web' ? makeWebObjectUrl(audio) : track.uri,
             artworkUri,
+            customArtworkUri,
+            lyrics: track.lyrics ?? track.metadata?.Lyrics,
           };
           if (
             track.metadataLoaded &&
@@ -2033,11 +2229,20 @@ function MusicPlayer() {
         const migratedTracksById = new Map(
           migratedTracks.map((track) => [track.id, track]),
         );
-        const retainedTracks = validTracks.map(
-          (track) => migratedTracksById.get(track.id) ?? track,
-        );
+        const retainedTracks = validTracks.map((track) => {
+          const migratedTrack = migratedTracksById.get(track.id);
+          if (migratedTrack) return migratedTrack;
+          return { ...track, unavailable: true };
+        });
         const unavailableTrackCount = validTracks.length - availableTracks.length;
         if (active) {
+          if (Platform.OS === 'web') {
+            try {
+              await reconcileWebAudioLibrary(validTracks.map((track) => track.id));
+            } catch (error) {
+              setNotice(`Could not reconcile browser music storage: ${errorMessage(error)}`);
+            }
+          }
           setTracks(retainedTracks);
           const libraryChanged = migratedTracks.some(
             (track) => {
@@ -2139,6 +2344,7 @@ function MusicPlayer() {
     let active = true;
     const subscription = AppState.addEventListener('change', (state) => {
       if (state !== 'active') return;
+      setDropFolderScanRequest((request) => request + 1);
       void (async () => {
         const [savedLibrary, savedPlaylists] = await Promise.all([
           AsyncStorage.getItem(MUSIC_LIBRARY_KEY),
@@ -2203,7 +2409,7 @@ function MusicPlayer() {
     } catch (error) {
       setNotice(`Could not update equalizer output: ${errorMessage(error)}`);
     }
-  }, []);
+  }, [setNotice]);
 
   useEffect(() => {
     let active = true;
@@ -2265,7 +2471,7 @@ function MusicPlayer() {
         setNotice(`Could not update playback controls: ${errorMessage(error)}`);
       });
     },
-    [currentTrack, playback.duration],
+    [currentTrack, playback.duration, setNotice],
   );
 
   const playTrack = (track: Track, queue?: Track[]) => {
@@ -2290,6 +2496,10 @@ function MusicPlayer() {
       return;
     }
     currentTrackIdRef.current = track.id;
+    lastRecordedPlayTrackRef.current = null;
+    crossfadeTriggeredRef.current = false;
+    listeningTrackRef.current = null;
+    lastListeningPositionRef.current = 0;
     setPlayback({ currentTime: 0, duration: 0, playing: false });
     setCurrentTrack(track);
     setNotice('');
@@ -2305,6 +2515,10 @@ function MusicPlayer() {
   const toggleShuffle = () => {
     if (isShuffling) {
       setIsShuffling(false);
+      const restoredQueue = currentTrack
+        ? [currentTrack, ...sortedTracks.filter((track) => track.id !== currentTrack.id)]
+        : sortedTracks;
+      setPlaybackQueue(restoredQueue);
       return;
     }
 
@@ -2510,13 +2724,94 @@ function MusicPlayer() {
     [],
   );
 
-  const onAudioStatus = useCallback(
-    (trackId: string, status: { currentTime: number; duration: number; playing: boolean }) => {
+  const onAudioStatus = (
+    trackId: string,
+    status: { currentTime: number; duration: number; playing: boolean },
+  ) => {
       if (currentTrackIdRef.current !== trackId) return;
       setPlayback(status);
-    },
-    [],
-  );
+      if (status.playing && status.duration > 0) {
+        if (listeningTrackRef.current !== trackId) {
+          listeningTrackRef.current = trackId;
+          lastListeningPositionRef.current = status.currentTime;
+        } else {
+          const positionElapsed = status.currentTime - lastListeningPositionRef.current;
+          if (positionElapsed > 0 && positionElapsed <= 5) {
+            pendingListeningSecondsRef.current.set(
+              trackId,
+              (pendingListeningSecondsRef.current.get(trackId) ?? 0) + positionElapsed,
+            );
+          }
+          lastListeningPositionRef.current = status.currentTime;
+        }
+
+        const pendingSeconds = pendingListeningSecondsRef.current.get(trackId) ?? 0;
+        if (pendingSeconds >= 5) {
+          const secondsToPersist = Math.floor(pendingSeconds);
+          pendingListeningSecondsRef.current.set(trackId, pendingSeconds - secondsToPersist);
+          void updateLibrary((currentTracks) =>
+            currentTracks.map((track) =>
+              track.id === trackId
+                ? {
+                    ...track,
+                    duration: status.duration,
+                    listeningSeconds: (track.listeningSeconds ?? 0) + secondsToPersist,
+                  }
+                : track,
+            ),
+          ).catch((error: unknown) => {
+            setNotice(`Could not save listening statistics: ${errorMessage(error)}`);
+          });
+        }
+
+        if (
+          crossfadeSeconds > 0 &&
+          !crossfadeTriggeredRef.current &&
+          status.duration - status.currentTime <= crossfadeSeconds &&
+          !isRepeating
+        ) {
+          crossfadeTriggeredRef.current = true;
+          if (crossfadeIntervalRef.current !== null) {
+            clearInterval(crossfadeIntervalRef.current);
+          }
+          let elapsedMs = 0;
+          const durationMs = crossfadeSeconds * 1000;
+          crossfadeIntervalRef.current = setInterval(() => {
+            elapsedMs += 100;
+            const ratio = Math.max(0, 1 - elapsedMs / durationMs);
+            try {
+              audioRef.current?.setVolume(playerVolume * ratio);
+            } catch {
+              // Volume fading is best-effort if the platform handle rejects it.
+            }
+            if (elapsedMs >= durationMs) {
+              if (crossfadeIntervalRef.current !== null) {
+                clearInterval(crossfadeIntervalRef.current);
+                crossfadeIntervalRef.current = null;
+              }
+              try {
+                audioRef.current?.setVolume(0);
+              } catch {
+                // Volume fading is best-effort if the platform handle rejects it.
+              }
+              const currentIndex = playbackQueue.findIndex((item) => item.id === trackId);
+              if (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) {
+                crossfadeIncomingRef.current = true;
+                moveTrack(1);
+              } else {
+                crossfadeIncomingRef.current = false;
+                crossfadeTriggeredRef.current = false;
+                try {
+                  audioRef.current?.setVolume(playerVolume);
+                } catch {
+                  // Volume restore is best-effort if the platform handle rejects it.
+                }
+              }
+            }
+          }, 100);
+        }
+      }
+  };
 
   const onAudioLoad = useCallback((trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
@@ -2528,14 +2823,45 @@ function MusicPlayer() {
 
     try {
       if (Platform.OS === 'web') {
-        element.setVolume(playerVolume);
+        element.setVolume(crossfadeIncomingRef.current ? 0 : playerVolume);
         element.play();
+        if (crossfadeIncomingRef.current) {
+          if (crossfadeIntervalRef.current !== null) {
+            clearInterval(crossfadeIntervalRef.current);
+          }
+          let elapsedMs = 0;
+          const durationMs = crossfadeSeconds * 1000;
+          crossfadeIntervalRef.current = setInterval(() => {
+            elapsedMs += 100;
+            try {
+              element.setVolume(
+                playerVolume * Math.min(1, elapsedMs / Math.max(1, durationMs)),
+              );
+            } catch {
+              // Volume fading is best-effort if the platform handle rejects it.
+            }
+            if (elapsedMs >= durationMs) {
+              if (crossfadeIntervalRef.current !== null) {
+                clearInterval(crossfadeIntervalRef.current);
+                crossfadeIntervalRef.current = null;
+              }
+              crossfadeIncomingRef.current = false;
+              crossfadeTriggeredRef.current = false;
+              try {
+                element.setVolume(crossfadeIncomingRef.current ? 0 : playerVolume);
+              } catch {
+                // Volume restore is best-effort if the platform handle rejects it.
+              }
+            }
+          }, 100);
+        }
         updateNotification('playing');
         return;
       }
       if (!audioContext) {
         throw new Error('The audio processing context is unavailable.');
       }
+      element.setVolume(playerVolume);
 
       if (Platform.OS === 'ios') {
         try {
@@ -2580,7 +2906,20 @@ function MusicPlayer() {
         equalizerFilters.current.forEach((filter) => filter.disconnect());
         equalizerSource.current = null;
         equalizerFilters.current = [];
+        if (nextSource) {
+          try {
+            nextSource.connect(audioContext.destination);
+            equalizerSource.current = nextSource;
+            setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
+          } catch (fallbackError) {
+            setNotice(
+              `Equalizer and direct audio fallback are unavailable: ${errorMessage(fallbackError)}`,
+            );
+          }
+        }
+        if (equalizerSource.current === null) {
         setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
+        }
       }
 
       void (async () => {
@@ -2606,6 +2945,36 @@ function MusicPlayer() {
           await audioContext.resume();
           if (currentTrackIdRef.current !== trackId) return;
           element.play();
+          if (crossfadeIncomingRef.current) {
+            if (crossfadeIntervalRef.current !== null) {
+              clearInterval(crossfadeIntervalRef.current);
+            }
+            let elapsedMs = 0;
+            const durationMs = crossfadeSeconds * 1000;
+            crossfadeIntervalRef.current = setInterval(() => {
+              elapsedMs += 100;
+              try {
+                element.setVolume(
+                  playerVolume * Math.min(1, elapsedMs / Math.max(1, durationMs)),
+                );
+              } catch {
+                // Volume fading is best-effort if the platform handle rejects it.
+              }
+              if (elapsedMs >= durationMs) {
+                if (crossfadeIntervalRef.current !== null) {
+                  clearInterval(crossfadeIntervalRef.current);
+                  crossfadeIntervalRef.current = null;
+                }
+                crossfadeIncomingRef.current = false;
+                crossfadeTriggeredRef.current = false;
+                try {
+                  element.setVolume(playerVolume);
+                } catch {
+                  // Volume restore is best-effort if the platform handle rejects it.
+                }
+              }
+            }, 100);
+          }
           updateNotification('playing');
         } catch (error) {
           setNotice(`Could not start audio playback: ${errorMessage(error)}`);
@@ -2614,7 +2983,7 @@ function MusicPlayer() {
     } catch (error) {
       setNotice(`Could not apply the equalizer: ${errorMessage(error)}`);
     }
-  }, [audioContext, equalizerSettings, playerVolume, updateNotification]);
+  }, [audioContext, crossfadeSeconds, equalizerSettings, playerVolume, updateNotification]);
 
   const onAudioError = (trackId: string, error: Error) => {
     if (currentTrackIdRef.current !== trackId) return;
@@ -2627,11 +2996,28 @@ function MusicPlayer() {
   const onAudioPlay = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
     setPlayback((status) => ({ ...status, playing: true }));
+    if (lastRecordedPlayTrackRef.current !== trackId) {
+      lastRecordedPlayTrackRef.current = trackId;
+      void updateLibrary((currentTracks) =>
+        currentTracks.map((track) =>
+          track.id === trackId
+            ? {
+                ...track,
+                playCount: (track.playCount ?? 0) + 1,
+                lastPlayedAt: Date.now(),
+              }
+            : track,
+        ),
+      ).catch((error: unknown) => {
+        setNotice(`Could not save listening history: ${errorMessage(error)}`);
+      });
+    }
     updateNotification('playing', playback.currentTime);
   };
 
   const onAudioPause = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
+    listeningTrackRef.current = null;
     setPlayback((status) => ({ ...status, playing: false }));
     updateNotification('paused', playback.currentTime);
   };
@@ -2639,12 +3025,28 @@ function MusicPlayer() {
   const onAudioEnded = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
     if (isRepeating) return;
+    crossfadeTriggeredRef.current = false;
+    crossfadeIncomingRef.current = false;
+    if (crossfadeIntervalRef.current !== null) {
+      clearInterval(crossfadeIntervalRef.current);
+      crossfadeIntervalRef.current = null;
+    }
+    listeningTrackRef.current = null;
+    lastListeningPositionRef.current = 0;
+    try {
+      audioRef.current?.setVolume(playerVolume);
+    } catch {
+      // Volume restore is best-effort.
+    }
     setPlayback((status) => ({ ...status, playing: false }));
     const currentIndex = playbackQueue.findIndex((track) => track.id === trackId);
     if (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) {
       moveTrack(1);
     } else {
-      updateNotification('paused', playback.duration);
+      setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
+      void PlaybackNotificationManager.hide().catch((error: unknown) => {
+        setNotice(`Could not close playback controls: ${errorMessage(error)}`);
+      });
     }
   };
 
@@ -3304,6 +3706,70 @@ function MusicPlayer() {
     isLoading,
   ]);
 
+  const changeTrackArtwork = async (track: Track) => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: 'image/*',
+        multiple: false,
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled) return;
+      const asset = result.assets[0];
+      if (!asset) return;
+
+      let customArtworkUri: string;
+      if (Platform.OS === 'web') {
+        if (!asset.file) throw new Error('The selected artwork file is unavailable.');
+        await saveWebCustomArtwork(track.id, asset.file);
+        customArtworkUri = makeWebObjectUrl(asset.file);
+      } else {
+        if (!asset.uri) throw new Error('The selected artwork file is unavailable.');
+        const extension = asset.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
+        const artworkDirectory = new Directory(Paths.document, ARTWORK_FOLDER);
+        artworkDirectory.create({ intermediates: true, idempotent: true });
+        const destination = new File(artworkDirectory, `${track.id}-custom.${extension}`);
+        if (destination.exists) destination.delete();
+        await new File(asset.uri).copy(destination);
+        customArtworkUri = destination.uri;
+      }
+
+      await updateLibrary((currentTracks) =>
+        currentTracks.map((item) =>
+          item.id === track.id
+            ? { ...item, customArtworkUri }
+            : item,
+        ),
+      );
+      setNotice(`Artwork updated for “${track.title}”.`);
+    } catch (error) {
+      setNotice(`Could not update artwork: ${errorMessage(error)}`);
+    }
+  };
+
+  const clearTrackArtwork = async (track: Track) => {
+    try {
+      if (track.customArtworkUri) {
+        if (Platform.OS === 'web') {
+          await removeWebCustomArtwork(track.id);
+          revokeWebObjectUrl(track.customArtworkUri);
+        } else {
+          const file = new File(track.customArtworkUri);
+          if (file.exists) file.delete();
+        }
+      }
+      await updateLibrary((currentTracks) =>
+        currentTracks.map((item) =>
+          item.id === track.id
+            ? { ...item, customArtworkUri: undefined }
+            : item,
+        ),
+      );
+      setNotice(`Custom artwork cleared for “${track.title}”.`);
+    } catch (error) {
+      setNotice(`Could not clear artwork: ${errorMessage(error)}`);
+    }
+  };
+
   const removeTrack = (track: Track) => {
     const removeFromLibrary = () => {
       void (async () => {
@@ -3351,6 +3817,7 @@ function MusicPlayer() {
               await removeWebAudio(track.id);
               revokeWebObjectUrl(track.uri);
               if (track.artworkUri) revokeWebObjectUrl(track.artworkUri);
+              if (track.customArtworkUri) revokeWebObjectUrl(track.customArtworkUri);
             } else {
               if (track.uri !== track.sourceUri) {
                 const file = new File(track.uri);
@@ -3359,6 +3826,10 @@ function MusicPlayer() {
               if (track.artworkUri) {
                 const artworkFile = new File(track.artworkUri);
                 if (artworkFile.exists) artworkFile.delete();
+              }
+              if (track.customArtworkUri) {
+                const customArtworkFile = new File(track.customArtworkUri);
+                if (customArtworkFile.exists) customArtworkFile.delete();
               }
             }
           } catch (error) {
@@ -3530,7 +4001,7 @@ function MusicPlayer() {
           <Text style={styles.trackNumber}>
             {isCurrent && playback.playing ? '♫' : String(index + 1).padStart(2, '0')}
           </Text>
-          <Artwork seed={item.id} size={48} uri={item.artworkUri} styles={styles} />
+          <Artwork seed={item.id} size={48}           uri={getTrackArtworkUri(item)} styles={styles} />
           <View style={styles.trackInfo}>
             <Text numberOfLines={1} style={[styles.trackTitle, isCurrent && styles.activeTrackTitle]}>
               {item.title}
@@ -3613,7 +4084,10 @@ function MusicPlayer() {
           <Artwork
             seed={playlist.id}
             size={48}
-            uri={playlistTracks.find((track) => track.artworkUri)?.artworkUri}
+            uri={(() => {
+              const track = playlistTracks.find((item) => getTrackArtworkUri(item));
+              return track ? getTrackArtworkUri(track) : undefined;
+            })()}
             styles={styles}
           />
           <View style={styles.trackInfo}>
@@ -3664,6 +4138,7 @@ function MusicPlayer() {
     : listingGroups
       ? groupedLibrary.length
       : tracksForList.length;
+  const fixedHistoryView = browseMode === 'recent' || browseMode === 'mostPlayed';
   const knownSortFields = new Set([
     'Title',
     'Artist',
@@ -3765,7 +4240,8 @@ function MusicPlayer() {
         </View>
       </View>
 
-      {(tracks.length > 0 || (listingPlaylists && playlists.length > 0)) && (
+      {!fixedHistoryView &&
+        (tracks.length > 0 || (listingPlaylists && playlists.length > 0)) && (
         <View style={styles.sortRow}>
           <Text style={styles.sortLabel}>SORT BY</Text>
           <ScrollView
@@ -3822,9 +4298,10 @@ function MusicPlayer() {
       )}
 
       {(tracks.length > 0 || playlists.length > 0) && (
-        <GlassSurface light={isLightTheme} contentStyle={styles.searchBoxContent} intensity={30} style={styles.searchBox}>
-          <Text style={styles.searchIcon}>⌕</Text>
-          <TextInput
+        <>
+          <GlassSurface light={isLightTheme} contentStyle={styles.searchBoxContent} intensity={30} style={styles.searchBox}>
+            <Text style={styles.searchIcon}>⌕</Text>
+            <TextInput
             accessibilityLabel={listingPlaylists ? 'Search playlists' : 'Search your songs'}
             autoCapitalize="none"
             onChangeText={setSearch}
@@ -3835,13 +4312,49 @@ function MusicPlayer() {
             selectionColor={COLORS.accent}
             style={styles.searchInput}
             value={search}
-          />
-          {search.length > 0 && (
-            <Pressable onPress={() => setSearch('')} accessibilityLabel="Clear search">
-              <Text style={styles.clearSearch}>×</Text>
-            </Pressable>
+            />
+            {search.length > 0 && (
+              <Pressable onPress={() => setSearch('')} accessibilityLabel="Clear search">
+                <Text style={styles.clearSearch}>×</Text>
+              </Pressable>
+            )}
+          </GlassSurface>
+          {!listingPlaylists && (
+            <ScrollView
+              contentContainerStyle={styles.filterChips}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+            >
+              {([
+                ['all', 'All'],
+                ['lyrics', 'Lyrics'],
+                ['favorites', 'Favorites'],
+                ['unplayed', 'Unplayed'],
+                ['ai', 'AI tagged'],
+              ] as const).map(([filter, label]) => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: advancedFilter === filter }}
+                  key={filter}
+                  onPress={() => setAdvancedFilter(filter)}
+                  style={[
+                    styles.filterChip,
+                    advancedFilter === filter && styles.filterChipSelected,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      advancedFilter === filter && styles.filterChipTextSelected,
+                    ]}
+                  >
+                    {label}
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
           )}
-        </GlassSurface>
+        </>
       )}
 
       {notice.length > 0 && (
@@ -3872,6 +4385,7 @@ function MusicPlayer() {
             onPlay={() => onAudioPlay(currentTrack.id)}
             ref={audioRef}
             source={currentTrack.uri}
+            preload={gaplessPlayback ? 'auto' : 'metadata'}
           >
             <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
           </Audio>
@@ -3952,6 +4466,74 @@ function MusicPlayer() {
               </View>
               <View style={styles.settingsDivider} />
               <Text style={styles.eyebrow}>FEATURES</Text>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Gapless playback</Text>
+                  <Text style={styles.settingDescription}>Preload the next track for smoother transitions.</Text>
+                </View>
+                <Pressable
+                  accessibilityRole="switch"
+                  accessibilityLabel="Gapless playback"
+                  accessibilityState={{ checked: gaplessPlayback }}
+                  onPress={() => setGaplessPlayback((value) => !value)}
+                  style={[styles.settingSwitch, { backgroundColor: gaplessPlayback ? COLORS.accent : COLORS.controlBorder }]}
+                >
+                  <View style={[styles.settingSwitchKnob, { alignSelf: gaplessPlayback ? 'flex-end' : 'flex-start', backgroundColor: gaplessPlayback ? COLORS.ink : COLORS.primaryText }]} />
+                </Pressable>
+              </View>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                    <Text style={styles.settingTitle}>End fade</Text>
+                    <Text style={styles.settingDescription}>Fade down before the next track starts.</Text>
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChips}>
+                  {[0, 3, 6, 9].map((seconds) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: crossfadeSeconds === seconds }}
+                      key={seconds}
+                      onPress={() => setCrossfadeSeconds(seconds)}
+                      style={[styles.filterChip, crossfadeSeconds === seconds && styles.filterChipSelected]}
+                    >
+                      <Text style={[styles.filterChipText, crossfadeSeconds === seconds && styles.filterChipTextSelected]}>
+                        {seconds === 0 ? 'OFF' : `${seconds}s`}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </View>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Player theme</Text>
+                  <Text style={styles.settingDescription}>Choose an accent for the now-playing screen.</Text>
+                </View>
+                <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChips}>
+                  {([
+                    ['lime', '#D6F36A'],
+                    ['violet', '#A99AE8'],
+                    ['sunset', '#E39C76'],
+                    ['ocean', '#7FC9B9'],
+                  ] as const).map(([themeName, color]) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: playerTheme === themeName }}
+                      key={themeName}
+                      onPress={() => setPlayerTheme(themeName)}
+                      style={[styles.themeSwatch, { backgroundColor: color }, playerTheme === themeName && styles.themeSwatchSelected]}
+                    >
+                      <Text style={styles.themeSwatchText}>{playerTheme === themeName ? '✓' : ''}</Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              </View>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Listening stats</Text>
+                  <Text style={styles.settingDescription}>
+                    {formatTime(tracks.reduce((total, track) => total + (track.listeningSeconds ?? 0), 0)).replace(/^/, '')} listened · {tracks.filter((track) => (track.playCount ?? 0) > 0).length} played
+                  </Text>
+                </View>
+              </View>
               {Platform.OS === 'web' ? (
                 <View style={styles.settingRow}>
                   <View style={styles.settingCopy}>
@@ -4312,7 +4894,7 @@ function MusicPlayer() {
                 onPress={openPlayer}
                 style={styles.miniPlayer}
               >
-                <Artwork seed={currentTrack.id} size={44} uri={currentTrack.artworkUri} styles={styles} />
+                <Artwork seed={currentTrack.id} size={44} uri={getTrackArtworkUri(currentTrack)} styles={styles} />
                 <View style={styles.miniInfo}>
                   <Text numberOfLines={1} style={styles.miniTitle}>{currentTrack.title}</Text>
                   <Text numberOfLines={1} style={styles.miniArtist}>{currentTrack.artist}</Text>
@@ -4538,7 +5120,12 @@ function MusicPlayer() {
         presentationStyle="fullScreen"
         visible={isPlayerOpen && currentTrack !== null}
       >
-        <SafeAreaView style={styles.playerScreen}>
+        <SafeAreaView
+          style={[
+            styles.playerScreen,
+            { borderTopColor: PLAYER_THEMES[playerTheme], borderTopWidth: 2 },
+          ]}
+        >
           <View style={styles.playerTopBar}>
             <Pressable
               accessibilityRole="button"
@@ -4553,6 +5140,15 @@ function MusicPlayer() {
               <Text style={styles.playerTopTitle}>FROM YOUR LIBRARY</Text>
             </View>
             <View style={styles.playerTopActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={sleepTimerEndsAt ? 'Change sleep timer' : 'Set sleep timer'}
+                onPress={() => setIsSleepTimerOpen(true)}
+                style={styles.queueButton}
+              >
+                <Text style={styles.equalizerButtonIcon}>{sleepTimerEndsAt ? '◷' : '○'}</Text>
+                {sleepTimerEndsAt && <Text style={styles.queueButtonCount}>{sleepTimerRemainingMinutes}</Text>}
+              </Pressable>
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Open queue, ${playbackQueue.length} songs`}
@@ -4597,7 +5193,7 @@ function MusicPlayer() {
                 <Artwork
                   seed={currentTrack.id}
                   size={playerArtworkSize - 18}
-                  uri={currentTrack.artworkUri}
+                  uri={getTrackArtworkUri(currentTrack)}
                   styles={styles}
                 />
               </GlassSurface>
@@ -4773,7 +5369,7 @@ function MusicPlayer() {
                           draggingQueueTrackId === track.id && styles.queueRowDragging,
                         ]}
                       >
-                        <Artwork seed={track.id} size={42} uri={track.artworkUri} styles={styles} />
+                        <Artwork seed={track.id} size={42} uri={getTrackArtworkUri(track)} styles={styles} />
                         <View style={styles.queueTrackCopy}>
                           <Text numberOfLines={1} style={styles.queueTrackTitle}>{track.title}</Text>
                           <Text numberOfLines={1} style={styles.queueTrackArtist}>{track.artist}</Text>
@@ -4806,7 +5402,7 @@ function MusicPlayer() {
                         },
                     ]}
                   >
-                    <Artwork seed={track.id} size={42} uri={track.artworkUri} styles={styles} />
+                    <Artwork seed={track.id} size={42} uri={getTrackArtworkUri(track)} styles={styles} />
                     <QueueDragHandle
                       id={track.id}
                       index={index}
@@ -4923,6 +5519,36 @@ function MusicPlayer() {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
+                accessibilityLabel={`Change artwork for ${trackOptionsTrack?.title ?? 'song'}`}
+                onPress={() => {
+                  if (trackOptionsTrack) void changeTrackArtwork(trackOptionsTrack);
+                  setTrackOptionsTrack(null);
+                }}
+                style={({ pressed }) => [
+                  styles.trackOption,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.trackOptionText}>Change artwork</Text>
+              </Pressable>
+              {trackOptionsTrack?.customArtworkUri && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Clear custom artwork for ${trackOptionsTrack.title}`}
+                  onPress={() => {
+                    if (trackOptionsTrack) void clearTrackArtwork(trackOptionsTrack);
+                    setTrackOptionsTrack(null);
+                  }}
+                  style={({ pressed }) => [
+                    styles.trackOption,
+                    pressed && styles.buttonPressed,
+                  ]}
+                >
+                  <Text style={styles.trackOptionText}>Clear custom artwork</Text>
+                </Pressable>
+              )}
+              <Pressable
+                accessibilityRole="button"
                 accessibilityLabel={`Remove ${trackOptionsTrack?.title ?? 'song'} from library`}
                 onPress={() => {
                   if (trackOptionsTrack) removeTrack(trackOptionsTrack);
@@ -4985,6 +5611,14 @@ function MusicPlayer() {
                     <Text selectable style={styles.metadataValue}>{value}</Text>
                   </View>
                 ))}
+                {(detailsTrack?.lyrics || detailsTrack?.metadata?.Lyrics) && (
+                  <View style={styles.metadataRow}>
+                    <Text style={styles.metadataLabel}>Lyrics</Text>
+                    <Text selectable style={styles.metadataValue}>
+                      {detailsTrack.lyrics ?? detailsTrack.metadata?.Lyrics}
+                    </Text>
+                  </View>
+                )}
               {detailsTrack?.aiAnalyzedAt !== undefined && (
                 <View style={styles.metadataRow}>
                   <Text style={styles.metadataLabel}>AI tags</Text>
@@ -5168,6 +5802,63 @@ function MusicPlayer() {
           </SafeAreaView>
         </View>
       </Modal>
+      <Modal
+        animationType="slide"
+        onRequestClose={() => setIsSleepTimerOpen(false)}
+        transparent
+        visible={isSleepTimerOpen}
+      >
+        <View style={styles.detailsBackdrop}>
+          <Pressable
+            accessible={false}
+            onPress={() => setIsSleepTimerOpen(false)}
+            style={StyleSheet.absoluteFill}
+          />
+          <SafeAreaView style={[styles.detailsSheet, styles.trackOptionsSheet]}>
+            <View style={styles.detailsHeader}>
+              <View style={styles.detailsHeading}>
+                <Text style={styles.eyebrow}>PLAYBACK</Text>
+                <Text style={styles.detailsTitle}>Sleep timer</Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close sleep timer"
+                onPress={() => setIsSleepTimerOpen(false)}
+                hitSlop={10}
+              >
+                <Text style={styles.detailsClose}>×</Text>
+              </Pressable>
+            </View>
+            <View style={styles.trackOptionsList}>
+              {[0, 15, 30, 45, 60].map((minutes) => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: sleepTimerMinutes === minutes }}
+                  key={minutes}
+                  onPress={() => {
+                    setSleepTimerMinutes(minutes);
+                    setSleepTimerEndsAt(
+                      minutes > 0 ? Date.now() + minutes * 60_000 : null,
+                    );
+                    setSleepTimerRemainingMinutes(minutes);
+                    setNotice(
+                      minutes > 0
+                        ? `Sleep timer set for ${minutes} minutes.`
+                        : 'Sleep timer canceled.',
+                    );
+                    setIsSleepTimerOpen(false);
+                  }}
+                  style={styles.trackOption}
+                >
+                  <Text style={styles.trackOptionText}>
+                    {minutes === 0 ? 'Off' : `${minutes} minutes`}
+                  </Text>
+                </Pressable>
+              ))}
+            </View>
+          </SafeAreaView>
+        </View>
+      </Modal>
       <EqualizerSheet
         light={isLightTheme}
         onChange={changeEqualizerSettings}
@@ -5330,6 +6021,23 @@ function createStyles(COLORS: ThemeColors, isLight: boolean) {
     fontSize: 8,
     fontWeight: '800',
     letterSpacing: 0.8,
+  },
+  themeSwatch: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1,
+    borderColor: 'transparent',
+  },
+  themeSwatchSelected: {
+    borderColor: COLORS.primaryText,
+  },
+  themeSwatchText: {
+    color: COLORS.ink,
+    fontSize: 12,
+    fontWeight: '900',
   },
   settingsHeading: {
     marginTop: 20,
@@ -5684,6 +6392,33 @@ function createStyles(COLORS: ThemeColors, isLight: boolean) {
     color: COLORS.secondaryText,
     fontSize: 22,
     paddingLeft: 8,
+  },
+  filterChips: {
+    flexDirection: 'row',
+    gap: 7,
+    paddingBottom: 10,
+  },
+  filterChip: {
+    minHeight: 32,
+    paddingHorizontal: 12,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderColor: COLORS.controlBorder,
+  },
+  filterChipSelected: {
+    backgroundColor: COLORS.selectedSurface,
+    borderColor: COLORS.selectedBorder,
+  },
+  filterChipText: {
+    color: COLORS.secondaryText,
+    fontSize: 9,
+    fontWeight: '800',
+  },
+  filterChipTextSelected: {
+    color: COLORS.accent,
   },
   noticeGlass: {
     borderRadius: 12,

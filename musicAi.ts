@@ -95,10 +95,11 @@ function createGeneratedPlaylists(
         return score(second) - score(first);
       })
       .slice(0, 30);
+    const recommendedIds = [...new Set(recommendedTracks.map((track) => track.id))];
     generated.push({
       id: 'soundroom-ai:recommendations',
       name: 'AI Recommendations',
-      trackIds: recommendedTracks.map((track) => track.id),
+      trackIds: recommendedIds,
       createdAt: existingById.get('soundroom-ai:recommendations')?.createdAt ?? now,
       updatedAt: now,
       generatedByAi: true,
@@ -108,9 +109,11 @@ function createGeneratedPlaylists(
   const tracksByTag = new Map<string, { label: string; trackIds: string[] }>();
   for (const track of eligibleTracks) {
     for (const tag of track.aiTags ?? []) {
-      const id = `soundroom-ai:${tag.category}:${tag.label.toLocaleLowerCase()}`;
-      const group = tracksByTag.get(id) ?? { label: tag.label, trackIds: [] };
-      group.trackIds.push(track.id);
+      const normalizedLabel = tag.label.trim().toLocaleLowerCase();
+      if (!normalizedLabel) continue;
+      const id = `soundroom-ai:${tag.category}:${normalizedLabel}`;
+      const group = tracksByTag.get(id) ?? { label: tag.label.trim(), trackIds: [] };
+      if (!group.trackIds.includes(track.id)) group.trackIds.push(track.id);
       tracksByTag.set(id, group);
     }
   }
@@ -217,13 +220,18 @@ async function processPendingMusicAiTracksInternal(
     const mergedTracks = latestParsedLibrary.map((track) => {
       const analyzedTrack = analyzedById.get(track.id);
       if (!analyzedTrack || analyzedTrack.aiAnalyzedAt === undefined) return track;
-      return {
+      const mergedTrack: MusicAiTrack = {
         ...track,
         aiTags: analyzedTrack.aiTags ?? [],
         aiAnalyzedAt: analyzedTrack.aiAnalyzedAt,
         aiAnalysisVersion: analyzedTrack.aiAnalysisVersion,
-        ...(analyzedTrack.aiError ? { aiError: analyzedTrack.aiError } : {}),
       };
+      if (analyzedTrack.aiError) {
+        mergedTrack.aiError = analyzedTrack.aiError;
+      } else {
+        delete mergedTrack.aiError;
+      }
+      return mergedTrack;
     });
 
     const latestSavedPlaylists = await AsyncStorage.getItem(MUSIC_PLAYLISTS_KEY);

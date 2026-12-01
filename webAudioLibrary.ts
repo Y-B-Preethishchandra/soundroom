@@ -57,6 +57,10 @@ export function webArtworkUri(id: string) {
   return `web-artwork:${id}`;
 }
 
+export function webCustomArtworkUri(id: string) {
+  return `web-custom-artwork:${id}`;
+}
+
 export function isWebTrackUri(uri: string) {
   return uri.startsWith(WEB_TRACK_PREFIX);
 }
@@ -77,10 +81,42 @@ export async function loadWebArtwork(id: string): Promise<Blob | undefined> {
   return runTransaction('readonly', (store) => store.get(webArtworkUri(id)));
 }
 
+export async function saveWebCustomArtwork(id: string, artwork: Blob) {
+  await runTransaction('readwrite', (store) => store.put(artwork, webCustomArtworkUri(id)));
+}
+
+export async function loadWebCustomArtwork(id: string): Promise<Blob | undefined> {
+  return runTransaction('readonly', (store) => store.get(webCustomArtworkUri(id)));
+}
+
+export async function removeWebCustomArtwork(id: string) {
+  await runTransaction('readwrite', (store) => store.delete(webCustomArtworkUri(id)));
+}
+
 export async function removeWebAudio(id: string) {
   await runTransaction('readwrite', (store) => {
     const request = store.delete(id);
     store.delete(webArtworkUri(id));
+    store.delete(webCustomArtworkUri(id));
+    return request;
+  });
+}
+
+export async function reconcileWebAudioLibrary(trackIds: string[]) {
+  await runTransaction('readwrite', (store) => {
+    const validKeys = new Set(trackIds);
+    const request = store.getAllKeys();
+    request.onsuccess = () => {
+      for (const key of request.result) {
+        if (typeof key !== 'string') continue;
+        const isTrackKey = validKeys.has(key);
+        const isArtworkKey = key.startsWith('web-artwork:')
+          && validKeys.has(key.slice('web-artwork:'.length));
+        const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
+          && validKeys.has(key.slice('web-custom-artwork:'.length));
+        if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey) store.delete(key);
+      }
+    };
     return request;
   });
 }
