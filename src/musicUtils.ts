@@ -33,9 +33,49 @@ const METADATA_COLLATOR = new Intl.Collator(undefined, {
   sensitivity: 'base',
 });
 
+const AUDIO_EXTENSION_BY_MIME: Record<string, string> = {
+  'application/ogg': '.ogg',
+  'audio/aac': '.aac',
+  'audio/aiff': '.aiff',
+  'audio/amr': '.amr',
+  'audio/flac': '.flac',
+  'audio/m4a': '.m4a',
+  'audio/mp4': '.m4a',
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/ogg': '.ogg',
+  'audio/opus': '.opus',
+  'audio/wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/x-aac': '.aac',
+  'audio/x-aiff': '.aiff',
+  'audio/x-caf': '.caf',
+  'audio/x-flac': '.flac',
+  'audio/x-m4a': '.m4a',
+  'audio/x-wav': '.wav',
+  'audio/3gpp': '.3gp',
+  'audio/3gpp2': '.3g2',
+};
+
 export function isAudioFileName(name: string): boolean {
   const extension = name.split('.').pop()?.toLowerCase();
   return extension !== undefined && AUDIO_FILE_EXTENSIONS.has(extension);
+}
+
+/**
+ * Strips Android SAF volume prefixes (such as `primary:` or `home:`) and
+ * ensures extensionless MIME-identified audio files carry a usable extension.
+ */
+export function normalizeImportedFileName(rawName: string, mimeType?: string): string {
+  const stripped = rawName
+    .trim()
+    .replace(/^(?:primary|home|[0-9a-f]{4}-[0-9a-f]{4}):/i, '')
+    .trim();
+  const baseName = stripped || rawName.trim() || 'audio';
+  if (isAudioFileName(baseName)) return baseName;
+  const normalizedMime = mimeType?.split(';', 1)[0]?.trim().toLowerCase();
+  const extension = normalizedMime ? AUDIO_EXTENSION_BY_MIME[normalizedMime] : undefined;
+  return extension && !baseName.includes('.') ? `${baseName}${extension}` : baseName;
 }
 
 export function isAudioAsset(asset: ImportAudioAsset): boolean {
@@ -288,4 +328,78 @@ export function groupDetails(
     title,
     subtitle: mode === 'albums' ? albumArtist : '',
   };
+}
+
+export function parseLocalDayTimestamp(day: string): number | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const dateOfMonth = Number(match[3]);
+  const parsed = new Date(year, month - 1, dateOfMonth);
+  if (
+    parsed.getFullYear() !== year ||
+    parsed.getMonth() !== month - 1 ||
+    parsed.getDate() !== dateOfMonth
+  ) {
+    return null;
+  }
+  return parsed.getTime();
+}
+
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function normalizedBasename(value: string): string {
+  const withoutQuery = safeDecodeUriComponent(value.trim())
+    .replace(/\\/g, '/')
+    .split(/[?#]/)[0]
+    .toLocaleLowerCase();
+  return withoutQuery.split('/').pop() ?? withoutQuery;
+}
+
+export function matchM3uLibraryEntry(
+  entry: string,
+  tracks: Track[],
+): Track | undefined {
+  const trimmed = entry.trim();
+  if (!trimmed) return undefined;
+
+  const rawLower = trimmed.toLocaleLowerCase();
+  const decodedLower = safeDecodeUriComponent(trimmed).toLocaleLowerCase();
+  const rawName = rawLower.replace(/\\/g, '/').split(/[?#]/)[0].split('/').pop() ?? rawLower;
+  const decodedName = normalizedBasename(trimmed);
+
+  return (
+    tracks.find((track) => {
+      const source = track.sourceUri?.toLocaleLowerCase();
+      return source === rawLower || source === decodedLower;
+    }) ??
+    tracks.find((track) => {
+      const uri = track.uri.toLocaleLowerCase();
+      return uri === rawLower || uri === decodedLower;
+    }) ??
+    tracks.find((track) => {
+      const fileName = track.fileName.toLocaleLowerCase();
+      return fileName === rawLower || fileName === decodedLower;
+    }) ??
+    tracks.find((track) => {
+      const fileName = track.fileName.toLocaleLowerCase();
+      return (
+        (rawName.length > 0 && fileName === rawName) ||
+        (decodedName.length > 0 && fileName === decodedName)
+      );
+    }) ??
+    tracks.find(
+      (track) =>
+        Boolean(track.sourceUri) &&
+        decodedName.length > 0 &&
+        normalizedBasename(track.sourceUri ?? '') === decodedName,
+    )
+  );
 }

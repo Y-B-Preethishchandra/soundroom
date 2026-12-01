@@ -1,6 +1,6 @@
 import Slider from '@react-native-community/slider';
 import { useAudioTagContext } from 'react-native-audio-api';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Image,
   PanResponder,
@@ -154,10 +154,15 @@ export function AudioStatusBridge({
 }) {
   const { currentTime, duration, playbackState } = useAudioTagContext();
   const playing = playbackState === 'playing' || playbackState === 'buffering';
+  const onStatusRef = useRef(onStatus);
 
   useEffect(() => {
-    onStatus(trackId, { currentTime, duration, playing });
-  }, [currentTime, duration, onStatus, playing, trackId]);
+    onStatusRef.current = onStatus;
+  }, [onStatus]);
+
+  useEffect(() => {
+    onStatusRef.current(trackId, { currentTime, duration, playing });
+  }, [currentTime, duration, playing, trackId]);
 
   return null;
 }

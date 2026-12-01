@@ -7,6 +7,21 @@ export const FAVORITES_KEY = "@iptv-player/favorites";
 export const SETTINGS_KEY = "@iptv-player/settings";
 export const STORAGE_SCHEMA_KEY = "@iptv-player/schema-version";
 export const STORAGE_SCHEMA_VERSION = 1;
+export const MAX_NATIVE_SERIALIZED_IPTV_CHARS = 12_000_000;
+export const MAX_WEB_SERIALIZED_IPTV_CHARS = 4_000_000;
+
+export function validateSerializedStorageSize(
+  serialized: string,
+  label: string,
+  maxChars: number,
+): void {
+  if (serialized.length > maxChars) {
+    const limitMb = Math.max(1, Math.round(maxChars / 1_000_000));
+    throw new Error(
+      `${label} exceed the local storage limit (${limitMb} MB). Remove an older source before adding another.`,
+    );
+  }
+}
 
 export type PlayerSettings = {
   activeSourceId: string;

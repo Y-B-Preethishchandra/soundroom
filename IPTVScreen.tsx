@@ -28,7 +28,9 @@ import Pressable from "./src/TVFocusablePressable";
 import VlcStreamPlayer from "./src/components/VlcStreamPlayer";
 import {
   type Channel,
+  getUnsupportedPlaybackOptionError,
   type PlaylistSource,
+  resolveDrmType,
   validateHttpUrl,
 } from "./src/playlist";
 import {
@@ -50,13 +52,17 @@ import {
 import {
   FAVORITES_KEY,
   GUIDES_KEY,
+  MAX_NATIVE_SERIALIZED_IPTV_CHARS,
+  MAX_WEB_SERIALIZED_IPTV_CHARS,
   migrateStoredData,
   PLAYLISTS_KEY,
   SETTINGS_KEY,
   STORAGE_SCHEMA_KEY,
+  validateSerializedStorageSize,
   type PlayerSettings,
 } from "./src/storage";
 import {
+  cleanupOrphanPersistentChunks,
   readPersistentValue,
   writePersistentValue,
 } from "./src/persistentStorage";
@@ -78,6 +84,7 @@ type IPTVColors = {
 };
 
 const REQUEST_TIMEOUT_MS = 15_000;
+const SOURCE_FETCH_TIMEOUT_MS = 30_000;
 const MAX_RETRIES_PER_STREAM = 3;
 const RETRY_BASE_DELAY_MS = 1_500;
 const QUALITY_LIMITS = [
@@ -114,13 +121,7 @@ function buildVideoSource(channel: Channel, url: string): VideoSource {
   let drm: DRMOptions | undefined;
   const licenseServer = options?.drm?.licenseUri;
   if (licenseServer) {
-    const method = options.drm?.method?.toUpperCase() ?? "";
-    const type =
-      method.includes("FAIRPLAY") ? "fairplay" :
-      method.includes("WIDEVINE") ? "widevine" :
-      method.includes("PLAYREADY") ? "playready" :
-      method.includes("CLEARKEY") ? "clearkey" :
-      undefined;
+    const type = resolveDrmType(options.drm?.method);
     if (type) drm = { type, licenseServer, headers };
   }
 
@@ -133,7 +134,11 @@ function buildVideoSource(channel: Channel, url: string): VideoSource {
 
 async function fetchText(url: string, name: string): Promise<string> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, SOURCE_FETCH_TIMEOUT_MS);
   try {
     const response = await fetch(url, { signal: controller.signal });
     if (!response.ok) {
@@ -141,7 +146,7 @@ async function fetchText(url: string, name: string): Promise<string> {
     }
     return await response.text();
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
+    if (timedOut || (error instanceof Error && error.name === "AbortError")) {
       throw new Error(`Loading "${name}" timed out. Try again later.`);
     }
     throw error;
@@ -275,6 +280,8 @@ export default function IPTVScreen({
   const [favoriteChannelIds, setFavoriteChannelIds] = useState<string[]>([]);
   const favoriteChannelIdsRef = useRef<string[]>([]);
   const favoriteWriteQueueRef = useRef(Promise.resolve());
+  const sourceWriteQueueRef = useRef(Promise.resolve());
+  const guideWriteQueueRef = useRef(Promise.resolve());
   const [guideSources, setGuideSources] = useState<GuideSource[]>([]);
   const guideSourcesRef = useRef<GuideSource[]>([]);
   const [loadedGuides, setLoadedGuides] = useState<LoadedGuide[]>([]);
@@ -307,8 +314,13 @@ export default function IPTVScreen({
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCasting, setIsCasting] = useState(false);
-  const [vlcPlayback, setVlcPlayback] = useState<
-    { channelId: string; url: string; candidateIndex: number } | null
+  const [playbackOverride, setPlaybackOverride] = useState<
+    {
+      channelId: string;
+      mode: "vlc" | "native";
+      url: string;
+      candidateIndex: number;
+    } | null
   >(null);
   const [vlcIsPlaying, setVlcIsPlaying] = useState(false);
   const [vlcIsLoading, setVlcIsLoading] = useState(false);
@@ -358,27 +370,60 @@ export default function IPTVScreen({
     settingsRef.current = settings;
   }, [settings]);
 
-  const persistSources = async (next: PlaylistSource[]) => {
-    refreshGenerationRef.current += 1;
-    const serialized = await serializePlaylistSources(next);
-    await writePersistentValue(
-      AsyncStorage,
-      PLAYLISTS_KEY,
-      serialized,
+  const maxSerializedChars = Platform.OS === "web"
+    ? MAX_WEB_SERIALIZED_IPTV_CHARS
+    : MAX_NATIVE_SERIALIZED_IPTV_CHARS;
+
+  const updatePersistedSources = (
+    transform: (current: PlaylistSource[]) => PlaylistSource[],
+  ): Promise<PlaylistSource[]> => {
+    const operation = sourceWriteQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        refreshGenerationRef.current += 1;
+        const next = transform(sourcesRef.current);
+        const serialized = await serializePlaylistSources(next);
+        validateSerializedStorageSize(serialized, "Saved playlists", maxSerializedChars);
+        await writePersistentValue(
+          AsyncStorage,
+          PLAYLISTS_KEY,
+          serialized,
+        );
+        sourcesRef.current = next;
+        setSources(next);
+        return next;
+      });
+    sourceWriteQueueRef.current = operation.then(
+      () => undefined,
+      () => undefined,
     );
-    sourcesRef.current = next;
-    setSources(next);
+    return operation;
   };
 
-  const persistGuideSources = async (next: GuideSource[]) => {
-    refreshGenerationRef.current += 1;
-    await writePersistentValue(
-      AsyncStorage,
-      GUIDES_KEY,
-      JSON.stringify(next),
+  const updatePersistedGuideSources = (
+    transform: (current: GuideSource[]) => GuideSource[],
+  ): Promise<GuideSource[]> => {
+    const operation = guideWriteQueueRef.current
+      .catch(() => undefined)
+      .then(async () => {
+        refreshGenerationRef.current += 1;
+        const next = transform(guideSourcesRef.current);
+        const serialized = JSON.stringify(next);
+        validateSerializedStorageSize(serialized, "Saved programme guides", maxSerializedChars);
+        await writePersistentValue(
+          AsyncStorage,
+          GUIDES_KEY,
+          serialized,
+        );
+        guideSourcesRef.current = next;
+        setGuideSources(next);
+        return next;
+      });
+    guideWriteQueueRef.current = operation.then(
+      () => undefined,
+      () => undefined,
     );
-    guideSourcesRef.current = next;
-    setGuideSources(next);
+    return operation;
   };
 
   const saveFavoriteChannelIds = (next: string[]) => {
@@ -484,21 +529,21 @@ export default function IPTVScreen({
   const selectedChannel =
     allChannels.find((channel) => channel.id === settings.selectedChannelId) ??
       null;
+  const channelOverride = selectedChannel &&
+    playbackOverride?.channelId === selectedChannel.id
+    ? playbackOverride
+    : null;
   const isUsingVlc = Boolean(
     selectedChannel &&
       !selectedChannel.streamError &&
-      (!isNativePlayerUrl(selectedChannel.url) ||
-        vlcPlayback?.channelId === selectedChannel.id),
+      (channelOverride
+        ? channelOverride.mode === "vlc"
+        : !isNativePlayerUrl(selectedChannel.url)),
   );
-  const vlcStreamUrl = selectedChannel
-    ? selectedChannel.streamError
-      ? null
-      : vlcPlayback?.channelId === selectedChannel.id
-      ? vlcPlayback.url
-      : !isNativePlayerUrl(selectedChannel.url)
-      ? selectedChannel.url
-      : null
-    : null;
+  const vlcStreamUrl =
+    selectedChannel && !selectedChannel.streamError && isUsingVlc
+      ? channelOverride?.url ?? selectedChannel.url
+      : null;
   const selectedSourceKey = selectedChannel
     ? JSON.stringify([
       selectedChannel.id,
@@ -506,6 +551,13 @@ export default function IPTVScreen({
       selectedChannel.fallbackUrls ?? [],
     ])
     : null;
+  const castStreamUrls = useMemo(
+    () =>
+      selectedChannel
+        ? [selectedChannel.url, ...(selectedChannel.fallbackUrls ?? [])]
+        : [],
+    [selectedChannel],
+  );
   const programmeGuide = useMemo(() => {
     if (!selectedChannel) return [];
 
@@ -563,7 +615,80 @@ export default function IPTVScreen({
   const sourceLoadingRef = useRef(false);
   const loadedSourceKeyRef = useRef<string | null>(null);
   const vlcDesiredPlayingRef = useRef(false);
+  const nativeDesiredPlayingRef = useRef(true);
+  const systemPausedNativeRef = useRef(false);
   const refreshGenerationRef = useRef(0);
+
+  useEffect(() => {
+    if (nativeIsPlaying) {
+      systemPausedNativeRef.current = false;
+      nativeDesiredPlayingRef.current = true;
+    } else if (
+      active &&
+      !isCasting &&
+      !isUsingVlc &&
+      !systemPausedNativeRef.current &&
+      status === "readyToPlay"
+    ) {
+      nativeDesiredPlayingRef.current = false;
+    }
+  }, [active, isCasting, isUsingVlc, nativeIsPlaying, status]);
+
+  const activateVlcCandidate = useCallback(
+    (
+      channel: Channel,
+      url: string,
+      candidateIndex: number,
+      recoveryMessageText: string,
+      { bumpRetryKey = false }: { bumpRetryKey?: boolean } = {},
+    ) => {
+      if (Platform.OS === "web") {
+        setPlaybackOverride(null);
+        vlcDesiredPlayingRef.current = false;
+        setVlcIsPlaying(false);
+        setVlcIsLoading(false);
+        setIsRetrying(false);
+        setRecoveryMessage(
+          isNativePlayerUrl(url)
+            ? recoveryMessageText
+            : "This stream protocol is not supported by the web player.",
+        );
+        return false;
+      }
+      const vlcCapabilityError = getUnsupportedPlaybackOptionError(
+        channel,
+        "vlc",
+      );
+      if (vlcCapabilityError) {
+        setPlaybackOverride(null);
+        vlcDesiredPlayingRef.current = false;
+        setVlcIsPlaying(false);
+        setVlcIsLoading(false);
+        setIsRetrying(false);
+        setVlcError(vlcCapabilityError);
+        setRecoveryMessage(vlcCapabilityError);
+        return false;
+      }
+      setPlaybackOverride({
+        channelId: channel.id,
+        mode: "vlc",
+        url,
+        candidateIndex,
+      });
+      vlcDesiredPlayingRef.current = true;
+      if (bumpRetryKey) {
+        setVlcRetryKey((current) => current + 1);
+      }
+      setVlcError("");
+      setVlcIsLoading(true);
+      setVlcIsPlaying(true);
+      setRecoveryMessage(recoveryMessageText);
+      systemPausedNativeRef.current = true;
+      player.pause();
+      return true;
+    },
+    [player],
+  );
 
   useEffect(() => {
     player.timeUpdateEventInterval =
@@ -583,6 +708,7 @@ export default function IPTVScreen({
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
       setIsRetrying(false);
+      systemPausedNativeRef.current = true;
       player.pause();
       return cleanup;
     }
@@ -590,6 +716,7 @@ export default function IPTVScreen({
     if (!selectedChannel) {
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = null;
+      systemPausedNativeRef.current = true;
       player.pause();
       return cleanup;
     }
@@ -597,8 +724,9 @@ export default function IPTVScreen({
     if (selectedChannel.streamError) {
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = selectedSourceKey;
+      systemPausedNativeRef.current = true;
       player.pause();
-      setVlcPlayback(null);
+      setPlaybackOverride(null);
       vlcDesiredPlayingRef.current = false;
       setVlcIsPlaying(false);
       setVlcIsLoading(false);
@@ -609,15 +737,14 @@ export default function IPTVScreen({
     }
 
     if (loadedSourceKeyRef.current === selectedSourceKey) {
-      if (
-        isNativePlayerUrl(selectedChannel.url) &&
-        vlcPlayback?.channelId !== selectedChannel.id
-      ) {
-        player.play();
-      } else if (isUsingVlc) {
-        setVlcIsPlaying(vlcDesiredPlayingRef.current);
-        player.pause();
+      if (!isUsingVlc) {
+        if (nativeDesiredPlayingRef.current) {
+          systemPausedNativeRef.current = false;
+          player.play();
+        }
       } else {
+        setVlcIsPlaying(vlcDesiredPlayingRef.current);
+        systemPausedNativeRef.current = true;
         player.pause();
       }
       return cleanup;
@@ -638,16 +765,26 @@ export default function IPTVScreen({
     vlcDesiredPlayingRef.current = false;
     setVlcIsPlaying(false);
     setVlcIsLoading(false);
-    setVlcPlayback(null);
+    setPlaybackOverride(null);
     if (!isNativePlayerUrl(selectedChannel.url)) {
-      setVlcPlayback({
-        channelId: selectedChannel.id,
-        url: selectedChannel.url,
-        candidateIndex: 0,
-      });
-      vlcDesiredPlayingRef.current = true;
-      setVlcIsPlaying(true);
-      setVlcIsLoading(true);
+      activateVlcCandidate(selectedChannel, selectedChannel.url, 0, "");
+      return cleanup;
+    }
+    const nativePlaybackError = getUnsupportedPlaybackOptionError(
+      selectedChannel,
+      Platform.OS === "web" ? "web" : "native",
+    );
+    if (nativePlaybackError) {
+      activeStreamUrlRef.current = null;
+      loadedSourceKeyRef.current = selectedSourceKey;
+      setPlaybackOverride(null);
+      vlcDesiredPlayingRef.current = false;
+      setVlcIsPlaying(false);
+      setVlcIsLoading(false);
+      setVlcError(nativePlaybackError);
+      setRecoveryMessage(nativePlaybackError);
+      setIsRetrying(false);
+      systemPausedNativeRef.current = true;
       player.pause();
       return cleanup;
     }
@@ -662,17 +799,19 @@ export default function IPTVScreen({
         prioritizeTimeOverSizeThreshold: true,
       };
     }
+    systemPausedNativeRef.current = false;
+    nativeDesiredPlayingRef.current = true;
     player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
     return cleanup;
   }, [
     player,
+    activateVlcCandidate,
     active,
     isCasting,
     isUsingVlc,
     selectedChannel,
     selectedSourceKey,
-    vlcPlayback,
   ]);
 
   useEffect(() => {
@@ -684,38 +823,52 @@ export default function IPTVScreen({
       nativeLoadingTimerRef.current = setTimeout(() => {
         nativeLoadingTimerRef.current = null;
         setIsRetrying(false);
-        setRecoveryMessage("The stream did not respond. Trying another source…");
         const streamUrls = [
           selectedChannel.url,
           ...(selectedChannel.fallbackUrls ?? []),
         ];
         const nextIndex = Math.min(streamIndexRef.current + 1, streamUrls.length - 1);
         if (nextIndex > streamIndexRef.current && nextIndex < streamUrls.length) {
+          const nextUrl = streamUrls[nextIndex];
           streamIndexRef.current = nextIndex;
-          activeStreamUrlRef.current = streamUrls[nextIndex];
-          if (!isNativePlayerUrl(streamUrls[nextIndex])) {
-            setVlcPlayback({
-              channelId: selectedChannel.id,
-              url: streamUrls[nextIndex],
-              candidateIndex: nextIndex,
-            });
-            vlcDesiredPlayingRef.current = true;
-            setVlcError("");
-            setVlcIsLoading(true);
-            setVlcIsPlaying(true);
-          } else {
-            player.replace(buildVideoSource(selectedChannel, streamUrls[nextIndex]));
-            player.play();
+          activeStreamUrlRef.current = nextUrl;
+          if (!isNativePlayerUrl(nextUrl)) {
+            activateVlcCandidate(
+              selectedChannel,
+              nextUrl,
+              nextIndex,
+              "The stream did not respond. Trying another source with VLC…",
+            );
+            return;
           }
-        } else {
-          setVlcPlayback({
+          const nativeError = getUnsupportedPlaybackOptionError(
+            selectedChannel,
+            Platform.OS === "web" ? "web" : "native",
+          );
+          if (nativeError) {
+            setRecoveryMessage(nativeError);
+            return;
+          }
+          setRecoveryMessage("The stream did not respond. Trying another source…");
+          setPlaybackOverride({
             channelId: selectedChannel.id,
-            url: activeStreamUrlRef.current ?? selectedChannel.url,
-            candidateIndex: streamIndexRef.current,
+            mode: "native",
+            url: nextUrl,
+            candidateIndex: nextIndex,
           });
-          setVlcError("");
-          setVlcIsLoading(true);
-          setVlcIsPlaying(true);
+          systemPausedNativeRef.current = false;
+          nativeDesiredPlayingRef.current = true;
+          player.replace(buildVideoSource(selectedChannel, nextUrl));
+          player.play();
+        } else {
+          activateVlcCandidate(
+            selectedChannel,
+            activeStreamUrlRef.current ?? selectedChannel.url,
+            streamIndexRef.current,
+            Platform.OS === "web"
+              ? "The stream did not respond in time. Check the source or try again."
+              : "The stream did not respond. Trying this stream with VLC…",
+          );
         }
       }, REQUEST_TIMEOUT_MS);
       return;
@@ -799,26 +952,26 @@ export default function IPTVScreen({
     ];
     const nextStreamIndex = streamIndexRef.current + 1;
     if (nextStreamIndex < streamUrls.length) {
+      const nextUrl = streamUrls[nextStreamIndex];
       streamIndexRef.current = nextStreamIndex;
-      activeStreamUrlRef.current = streamUrls[nextStreamIndex];
+      activeStreamUrlRef.current = nextUrl;
       retryAttemptRef.current = 0;
       qualityLimitIndexRef.current = 0;
-      if (!isNativePlayerUrl(streamUrls[nextStreamIndex])) {
-        if (Platform.OS !== "web") {
-          setVlcPlayback({
-            channelId: selectedChannel.id,
-            url: streamUrls[nextStreamIndex],
-            candidateIndex: nextStreamIndex,
-          });
-          setVlcError("");
-          setVlcIsPlaying(true);
-          setVlcIsLoading(true);
-          setRecoveryMessage("Trying this backup stream with VLC…");
-        } else {
-          setRecoveryMessage(
-            "This stream protocol is not supported by the web player.",
-          );
-        }
+      if (!isNativePlayerUrl(nextUrl)) {
+        activateVlcCandidate(
+          selectedChannel,
+          nextUrl,
+          nextStreamIndex,
+          "Trying this backup stream with VLC…",
+        );
+        return;
+      }
+      const nativeError = getUnsupportedPlaybackOptionError(
+        selectedChannel,
+        Platform.OS === "web" ? "web" : "native",
+      );
+      if (nativeError) {
+        setRecoveryMessage(nativeError);
         return;
       }
       if (Platform.OS !== "web") player.maxResolution = null;
@@ -827,22 +980,27 @@ export default function IPTVScreen({
           streamUrls.length - 1
         }…`,
       );
+      setPlaybackOverride({
+        channelId: selectedChannel.id,
+        mode: "native",
+        url: nextUrl,
+        candidateIndex: nextStreamIndex,
+      });
+      systemPausedNativeRef.current = false;
+      nativeDesiredPlayingRef.current = true;
       setIsRetrying(true);
-      player.replace(buildVideoSource(selectedChannel, streamUrls[nextStreamIndex]));
+      player.replace(buildVideoSource(selectedChannel, nextUrl));
       player.play();
       return;
     }
 
     if (Platform.OS !== "web") {
-      setVlcPlayback({
-        channelId: selectedChannel.id,
-        url: activeStreamUrlRef.current ?? selectedChannel.url,
-        candidateIndex: streamIndexRef.current,
-      });
-      setVlcError("");
-      setVlcIsPlaying(true);
-      setVlcIsLoading(true);
-      setRecoveryMessage("Trying this stream with VLC…");
+      activateVlcCandidate(
+        selectedChannel,
+        activeStreamUrlRef.current ?? selectedChannel.url,
+        streamIndexRef.current,
+        "Trying this stream with VLC…",
+      );
       return;
     }
 
@@ -850,6 +1008,7 @@ export default function IPTVScreen({
       "Could not recover this stream. Check the source or try again.",
     );
   }, [
+    activateVlcCandidate,
     isOffline,
     active,
     isCasting,
@@ -865,23 +1024,55 @@ export default function IPTVScreen({
     if (!selectedChannel || isCasting) return;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     retryTimerRef.current = null;
-    if (isUsingVlc && vlcStreamUrl) {
-      vlcDesiredPlayingRef.current = true;
-      setVlcError("");
-      setVlcIsPlaying(true);
-      setVlcIsLoading(true);
-      setVlcRetryKey((current) => current + 1);
-      setRecoveryMessage("Retrying stream with VLC…");
-      setIsRetrying(true);
-      return;
-    }
+    if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+    nativeLoadingTimerRef.current = null;
     retryAttemptRef.current = 0;
     streamIndexRef.current = 0;
     qualityLimitIndexRef.current = 0;
     activeStreamUrlRef.current = selectedChannel.url;
     sourceLoadingRef.current = false;
+
+    if (!isNativePlayerUrl(selectedChannel.url)) {
+      if (
+        activateVlcCandidate(
+          selectedChannel,
+          selectedChannel.url,
+          0,
+          "Retrying the primary stream with VLC…",
+          { bumpRetryKey: true },
+        )
+      ) {
+        setIsRetrying(true);
+      }
+      return;
+    }
+
+    const nativeError = getUnsupportedPlaybackOptionError(
+      selectedChannel,
+      Platform.OS === "web" ? "web" : "native",
+    );
+    if (nativeError) {
+      setPlaybackOverride(null);
+      vlcDesiredPlayingRef.current = false;
+      setVlcError(nativeError);
+      setVlcIsPlaying(false);
+      setVlcIsLoading(false);
+      setIsRetrying(false);
+      setRecoveryMessage(nativeError);
+      systemPausedNativeRef.current = true;
+      player.pause();
+      return;
+    }
+
+    setPlaybackOverride(null);
+    vlcDesiredPlayingRef.current = false;
+    setVlcError("");
+    setVlcIsPlaying(false);
+    setVlcIsLoading(false);
     if (Platform.OS !== "web") player.maxResolution = null;
     setRecoveryMessage("Retrying the primary stream…");
+    systemPausedNativeRef.current = false;
+    nativeDesiredPlayingRef.current = true;
     setIsRetrying(true);
     player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
@@ -898,7 +1089,10 @@ export default function IPTVScreen({
 
   const onCastingChange = useCallback((casting: boolean) => {
     setIsCasting(casting);
-    if (casting) player.pause();
+    if (casting) {
+      systemPausedNativeRef.current = true;
+      player.pause();
+    }
   }, [player]);
   const onCastError = useCallback((message: string) => {
     setError(message);
@@ -917,26 +1111,56 @@ export default function IPTVScreen({
       ...(selectedChannel.fallbackUrls ?? []),
     ];
     const currentIndex =
-      vlcPlayback?.channelId === selectedChannel.id
-        ? vlcPlayback.candidateIndex
+      playbackOverride?.channelId === selectedChannel.id
+        ? playbackOverride.candidateIndex
         : streamIndexRef.current;
     const nextIndex = Math.max(0, currentIndex) + 1;
     if (nextIndex < candidates.length) {
       const nextUrl = candidates[nextIndex];
       streamIndexRef.current = nextIndex;
       activeStreamUrlRef.current = nextUrl;
-      setVlcPlayback({
-        channelId: selectedChannel.id,
-        url: nextUrl,
-        candidateIndex: nextIndex,
-      });
-      vlcDesiredPlayingRef.current = true;
-      setVlcRetryKey((current) => current + 1);
-      setVlcError("");
-      setVlcIsPlaying(true);
-      setVlcIsLoading(true);
-      setRecoveryMessage(`Trying backup stream ${nextIndex + 1} of ${candidates.length} with VLC…`);
-      setIsRetrying(true);
+      if (isNativePlayerUrl(nextUrl)) {
+        const nativeError = getUnsupportedPlaybackOptionError(
+          selectedChannel,
+          Platform.OS === "web" ? "web" : "native",
+        );
+        if (!nativeError) {
+          setPlaybackOverride({
+            channelId: selectedChannel.id,
+            mode: "native",
+            url: nextUrl,
+            candidateIndex: nextIndex,
+          });
+          vlcDesiredPlayingRef.current = false;
+          setVlcError("");
+          setVlcIsPlaying(false);
+          setVlcIsLoading(false);
+          retryAttemptRef.current = 0;
+          qualityLimitIndexRef.current = 0;
+          sourceLoadingRef.current = false;
+          if (Platform.OS !== "web") player.maxResolution = null;
+          setRecoveryMessage(
+            `Trying backup stream ${nextIndex + 1} of ${candidates.length}…`,
+          );
+          systemPausedNativeRef.current = false;
+          nativeDesiredPlayingRef.current = true;
+          setIsRetrying(true);
+          player.replace(buildVideoSource(selectedChannel, nextUrl));
+          player.play();
+          return;
+        }
+      }
+      if (
+        activateVlcCandidate(
+          selectedChannel,
+          nextUrl,
+          nextIndex,
+          `Trying backup stream ${nextIndex + 1} of ${candidates.length} with VLC…`,
+          { bumpRetryKey: true },
+        )
+      ) {
+        setIsRetrying(true);
+      }
       return;
     }
     setVlcError(message);
@@ -945,7 +1169,7 @@ export default function IPTVScreen({
     setVlcIsPlaying(false);
     setVlcIsLoading(false);
     setIsRetrying(false);
-  }, [selectedChannel, vlcPlayback]);
+  }, [activateVlcCandidate, playbackOverride, player, selectedChannel]);
   const onVlcLoading = useCallback((loading: boolean) => {
     setVlcIsLoading(loading);
     if (!loading) setIsRetrying(false);
@@ -1015,6 +1239,7 @@ export default function IPTVScreen({
           }),
         ),
       ]);
+      if (refreshGeneration !== refreshGenerationRef.current) return;
 
       for (let index = 0; index < playlistResults.length; index += 1) {
         const result = playlistResults[index];
@@ -1057,33 +1282,53 @@ export default function IPTVScreen({
         refreshedGuides.get(source.id)?.source ?? source
       );
       try {
-        if (
-          nextSources.some((source, index) =>
-            source.cachedContents !== currentSources[index]?.cachedContents
-          )
-        ) {
-          const serialized = await serializePlaylistSources(nextSources);
-          await writePersistentValue(
-            AsyncStorage,
-            PLAYLISTS_KEY,
-            serialized,
-          );
-          sourcesRef.current = nextSources;
-          setSources(nextSources);
-        }
-        if (
-          nextGuides.some((source, index) =>
-            source.cachedContents !== currentGuides[index]?.cachedContents
-          )
-        ) {
-          await writePersistentValue(
-            AsyncStorage,
-            GUIDES_KEY,
-            JSON.stringify(nextGuides),
-          );
-          guideSourcesRef.current = nextGuides;
-          setGuideSources(nextGuides);
-        }
+        const writeSources = sourceWriteQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            if (
+              !nextSources.some((source, index) =>
+                source.cachedContents !== currentSources[index]?.cachedContents
+              )
+            ) return;
+            const serialized = await serializePlaylistSources(nextSources);
+            validateSerializedStorageSize(serialized, "Saved playlists", maxSerializedChars);
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            await writePersistentValue(
+              AsyncStorage,
+              PLAYLISTS_KEY,
+              serialized,
+            );
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            sourcesRef.current = nextSources;
+            setSources(nextSources);
+          });
+        sourceWriteQueueRef.current = writeSources.catch(() => undefined);
+        await writeSources;
+
+        const writeGuides = guideWriteQueueRef.current
+          .catch(() => undefined)
+          .then(async () => {
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            if (
+              !nextGuides.some((source, index) =>
+                source.cachedContents !== currentGuides[index]?.cachedContents
+              )
+            ) return;
+            const serializedGuides = JSON.stringify(nextGuides);
+            validateSerializedStorageSize(serializedGuides, "Saved programme guides", maxSerializedChars);
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            await writePersistentValue(
+              AsyncStorage,
+              GUIDES_KEY,
+              serializedGuides,
+            );
+            if (refreshGeneration !== refreshGenerationRef.current) return;
+            guideSourcesRef.current = nextGuides;
+            setGuideSources(nextGuides);
+          });
+        guideWriteQueueRef.current = writeGuides.catch(() => undefined);
+        await writeGuides;
       } catch (saveError) {
         failures.push(
           saveError instanceof Error
@@ -1092,6 +1337,7 @@ export default function IPTVScreen({
         );
       }
 
+      if (refreshGeneration !== refreshGenerationRef.current) return;
       setLoadedSources((current) =>
         sourcesRef.current.flatMap((source) => {
           const refreshed = refreshedPlaylists.get(source.id);
@@ -1125,6 +1371,11 @@ export default function IPTVScreen({
           AsyncStorage.getItem(SETTINGS_KEY),
           AsyncStorage.getItem(STORAGE_SCHEMA_KEY),
         ]);
+        await cleanupOrphanPersistentChunks(AsyncStorage, [
+          PLAYLISTS_KEY,
+          GUIDES_KEY,
+          FAVORITES_KEY,
+        ]).catch(() => undefined);
         const migrated = migrateStoredData({
           [PLAYLISTS_KEY]: playlists,
           [GUIDES_KEY]: guides,
@@ -1272,8 +1523,7 @@ export default function IPTVScreen({
           ...(contents ? { contents } : {}),
         };
         const loaded = await loadPlaylist(source);
-        const nextSources = [...sourcesRef.current, loaded.source];
-        await persistSources(nextSources);
+        await updatePersistedSources((current) => [...current, loaded.source]);
         setLoadedSources((current) => [...current, loaded]);
         setCountryFilter(null);
         setLanguageFilter(null);
@@ -1296,8 +1546,7 @@ export default function IPTVScreen({
           ...(contents ? { contents } : {}),
         };
         const loaded = await loadGuide(source);
-        const nextGuides = [...guideSourcesRef.current, loaded.source];
-        await persistGuideSources(nextGuides);
+        await updatePersistedGuideSources((current) => [...current, loaded.source]);
         setLoadedGuides((current) => [...current, loaded]);
         setNotice(
           `Added ${loaded.programmes.length} programmes from ${source.name}.`,
@@ -1322,11 +1571,10 @@ export default function IPTVScreen({
   };
 
   const removeSource = async (source: PlaylistSource) => {
-    const nextSources = sourcesRef.current.filter((item) =>
-      item.id !== source.id
-    );
     try {
-      await persistSources(nextSources);
+      await updatePersistedSources((current) =>
+        current.filter((item) => item.id !== source.id)
+      );
       setLoadedSources((current) =>
         current.filter((item) => item.source.id !== source.id)
       );
@@ -1363,11 +1611,10 @@ export default function IPTVScreen({
   };
 
   const removeGuide = async (source: GuideSource) => {
-    const nextGuides = guideSourcesRef.current.filter((item) =>
-      item.id !== source.id
-    );
     try {
-      await persistGuideSources(nextGuides);
+      await updatePersistedGuideSources((current) =>
+        current.filter((item) => item.id !== source.id)
+      );
       setLoadedGuides((current) =>
         current.filter((item) => item.source.id !== source.id)
       );
@@ -1589,10 +1836,7 @@ export default function IPTVScreen({
                                 channelId={selectedChannel.id}
                                 channelName={selectedChannel.name}
                                 streamUrl={selectedChannel.url}
-                                streamUrls={[
-                                  selectedChannel.url,
-                                  ...(selectedChannel.fallbackUrls ?? []),
-                                ]}
+                                streamUrls={castStreamUrls}
                                 tintColor={colors.ink}
                                 onCastingChange={onCastingChange}
                                 onError={onCastError}
@@ -1643,8 +1887,11 @@ export default function IPTVScreen({
                             vlcDesiredPlayingRef.current = nextPlaying;
                             setVlcIsPlaying(nextPlaying);
                           } else if (isPlaying) {
+                            nativeDesiredPlayingRef.current = false;
                             player.pause();
                           } else {
+                            systemPausedNativeRef.current = false;
+                            nativeDesiredPlayingRef.current = true;
                             player.play();
                           }
                         }}
@@ -1981,7 +2228,11 @@ export default function IPTVScreen({
               <FlatList
                 data={favoriteChannels}
                 keyExtractor={(item) => item.id}
-                scrollEnabled={false}
+                nestedScrollEnabled
+                initialNumToRender={12}
+                maxToRenderPerBatch={12}
+                windowSize={5}
+                style={styles.favoriteListViewport}
                 contentContainerStyle={styles.channelList}
                 ListEmptyComponent={
                   <Text style={styles.favoriteEmpty}>
@@ -2101,7 +2352,11 @@ export default function IPTVScreen({
               <FlatList
                 data={visibleChannels}
                 keyExtractor={(item) => item.id}
-                scrollEnabled={false}
+                nestedScrollEnabled
+                initialNumToRender={20}
+                maxToRenderPerBatch={20}
+                windowSize={7}
+                style={styles.channelListViewport}
                 contentContainerStyle={styles.channelList}
                 ListEmptyComponent={
                   <View style={styles.listEmpty}>
@@ -3030,6 +3285,8 @@ function createStyles(colors: IPTVColors) {
       fontWeight: "700",
       marginTop: 4,
     },
+    favoriteListViewport: { maxHeight: 280 },
+    channelListViewport: { maxHeight: 520 },
     channelList: { paddingTop: 10 },
     favoriteEmpty: {
       color: colors.muted,

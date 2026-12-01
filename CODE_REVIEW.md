@@ -1564,3 +1564,552 @@ fallback when `Directory.list()` cannot read the `content://` URI. The
 synchronous scan lock still prevents overlapping watcher/manual scans.
 
 **Validation:** Tests, TypeScript, lint, and diff checks pass after the change.
+
+## Third-pass re-review - 2026-12-01
+
+This pass re-audits the current Music Player, IPTV, Storage, Metadata, AI, and Android/Web implementation after the hotfixes and `RR-*`/`I11`/`I16`/`RR-13`/`RR-15` patches.
+
+Remediation note (2026-12-01): Fixes for `TR-M1` through `TR-M9` and `TR-I1` through `TR-I4` were implemented in `/Users/preethishchandray.b/Github/wavedeck`. Post-edit `npm test`, `npx tsc --noEmit`, and `npm run lint` still need to be executed from the `wavedeck` workspace because the active agent command runner remained bound to the pre-rename `soundroom` working directory.
+
+Validation at the time of the initial third-pass audit (before `TR-*` edits):
+
+- `npm test`: 47 tests passed
+- `npx tsc --noEmit`: passed
+- `npm run lint` (`HOME=/tmp npm run lint`): passed
+
+### Music player findings
+
+#### TR-M1 - High: Crossfade and gapless slot switches leave `equalizerSource` and `incomingEqualizerSource` misaligned
+
+**Severity:** High
+**Status:** Fixed (`equalizerSourceA`/`equalizerSourceB` per-slot refs + `activeAudioSlotRef` in `App.tsx`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioStatus`, `onAudioLoad`, `onAudioEnded`)
+
+When crossfade completes in `onAudioStatus` or gapless playback advances in `onAudioEnded`, `activeAudioSlot` flips from `'a'` to `'b'` (or vice versa), but `equalizerSource.current` and `incomingEqualizerSource.current` were not swapped. On the next non-crossfade track load, `onAudioLoad` called `equalizerSource.current?.disconnect()`, disconnecting the wrong slot's node and leaving the prior active `MediaElementAudioSourceNode` connected or recreated on the same `<Audio>` element.
+
+**Resolution:** Replaced `equalizerSource` / `incomingEqualizerSource` with dedicated per-slot refs (`equalizerSourceA`, `equalizerSourceB`) and `activeAudioSlotRef` so each `<Audio>` slot owns its `MediaElementAudioSourceNode` across crossfade and gapless slot flips.
+
+#### TR-M2 - High: `updateNotification` reads stale React state closures on track transitions
+
+**Severity:** High
+**Status:** Fixed (ref-backed defaults + explicit track/duration overrides + duration refresh in `onAudioStatus`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`updateNotification`, `playTrack`, `onAudioStatus`, `onAudioLoad`, `onAudioPlay`, `onAudioPause`, `onAudioEnded`)
+
+`updateNotification` read `currentTrack` and `playback.duration` from the current render closure. When invoked synchronously right after `setCurrentTrack(...)` in `playTrack`, `onAudioStatus` (crossfade end), or `onAudioEnded` (gapless advance), it sent the previous track's title/artist (or skipped showing when starting from `null`) until a later status event.
+
+**Resolution:** Synced `currentTrackRef`, `playbackCurrentTimeRef`, and `playbackDurationRef`, updated `updateNotification` to accept explicit `trackOverride` and `durationOverride` parameters with ref fallbacks, and refreshed the notification from `onAudioStatus` once non-zero track duration is reported.
+
+#### TR-M3 - Medium: `playTrack` on the current track after a slot switch seeks/plays slot A before `AudioHost` updates
+
+**Severity:** Medium
+**Status:** Fixed (restart active slot in place in `playTrack`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`playTrack`)
+
+If `activeAudioSlot` was `'b'` (after crossfade or gapless playback) and the user restarted the currently playing track via `playTrack(currentTrack)`, `playTrack` called `setActiveAudioSlot('a')` and immediately invoked `audioRefA.current?.seekToTime(0); audioRefA.current?.play()` before React committed the `AudioHost` prop update.
+
+**Resolution:** When `currentTrackRef.current?.id === track.id`, `playTrack` now keeps `activeAudioSlotRef.current` active, pauses/mutes only the inactive slot, and seeks/plays the currently loaded active slot directly.
+
+#### TR-M4 - Medium: `moveTrack` suppresses skip statistics whenever Repeat All is enabled
+
+**Severity:** Medium
+**Status:** Fixed (`recordSkip = true` parameter in `moveTrack`)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`moveTrack`, `onAudioEnded`)
+
+`moveTrack` guarded `skippedCount` with `if (currentTrack && !isRepeating && !isRepeatAll)`. When Repeat All was turned on, manually skipping tracks never incremented `skippedCount`, inflating completion-rate analytics.
+
+**Resolution:** Removed `!isRepeatAll` from the manual skip guard and added `recordSkip = true` to `moveTrack` so EOF auto-advance (`onAudioEnded` passes `moveTrack(1, false)`) does not count as a skip while manual skips always record under Repeat All.
+
+#### TR-M5 - Medium: `listeningHistorySummary` parses local `YYYY-MM-DD` keys as UTC
+
+**Severity:** Medium
+**Status:** Fixed (`parseLocalDayTimestamp` in `src/musicUtils.ts` + regression test)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`listeningHistorySummary`) and [musicUtils.ts](/Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts)
+
+`dailyListening` keys are recorded using local calendar dates (`getFullYear()`, `getMonth()`, `getDate()`), but `listeningHistorySummary` previously parsed them with `Date.parse(\`${day}T00:00:00Z\`)`, causing 7-day and 30-day totals to shift boundary days outside UTC.
+
+**Resolution:** Extracted `parseLocalDayTimestamp` (parsing `YYYY-MM-DD` strictly to local midnight and rejecting invalid calendar dates) and wired `listeningHistorySummary` to use it.
+
+#### TR-M6 - Medium: `stopSeeking` leaves `seekHoldActiveRef` set and `startSeeking` captures stale duration
+
+**Severity:** Medium
+**Status:** Fixed (reset `seekHoldActiveRef` in `stopSeeking` + read `playbackDurationRef` / `playbackCurrentTimeRef`)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`seekTo`, `stopSeeking`, `startSeeking`)
+
+`stopSeeking()` cleared `seekHoldIntervalRef` without resetting `seekHoldActiveRef.current = false`, and `seekByStep` inside `setInterval` captured `playback.duration` from the initial press render instead of a ref.
+
+**Resolution:** `stopSeeking()` now resets `seekHoldActiveRef.current = false`, and `startSeeking()` reads current time and duration from `playbackCurrentTimeRef` and `playbackDurationRef`.
+
+#### TR-M7 - Medium: M3U8 playlist export/import uses non-portable URIs and fails on Windows/encoded paths
+
+**Severity:** Medium
+**Status:** Fixed (`exportM3u8` source URI + `matchM3uLibraryEntry` in `src/musicUtils.ts`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`exportM3u8`, `importM3u8`) and [musicUtils.ts](/Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts)
+
+`exportM3u8` wrote `track.uri` (ephemeral `blob:` URLs on web or app-private UUID-prefixed paths on native), and `importM3u8` read the `tracks` state closure rather than `tracksRef.current` while splitting only on `'/'` without URL decoding.
+
+**Resolution:** `exportM3u8` exports `track.sourceUri ?? track.uri`, and `importM3u8` matches against `tracksRef.current` using `matchM3uLibraryEntry` (handling `\`, `/`, query strings, and percent-encoded paths/filenames).
+
+#### TR-M8 - Low/Medium: Playback listening stats serialize and rewrite the full library every 5 seconds
+
+**Severity:** Low/Medium
+**Status:** Fixed (increased periodic threshold to `LISTENING_FLUSH_INTERVAL_SECONDS = 30`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`LISTENING_FLUSH_INTERVAL_SECONDS`, `onAudioStatus`)
+
+During active playback, `onAudioStatus` called `updateLibrary` every 5 seconds, running `JSON.stringify` over the full `tracks` array and rewriting `MUSIC_LIBRARY_KEY`.
+
+**Resolution:** Raised the periodic active-playback flush threshold in `onAudioStatus` to `30` seconds while retaining immediate flushes on pause, seek, track change, end, stop, and backgrounding.
+
+#### TR-M9 - Medium: `musicAiModel.native.ts` copies `content://` URIs without `FileSystemLegacy.copyAsync` fallback
+
+**Severity:** Medium
+**Status:** Fixed (`stageContentAudioToFile` with `FileSystemLegacy.copyAsync` fallback)
+
+**Location:** [musicAiModel.native.ts](/Users/preethishchandray.b/Github/wavedeck/musicAiModel.native.ts) (`analyzeAudio`)
+
+`analyzeAudio` called `await new File(input).copy(temporaryFile)` for `content://` tracks, which can throw on Android SAF providers lacking `OpenableColumns.DISPLAY_NAME` or URIs containing `#`.
+
+**Resolution:** Added `stageContentAudioToFile` in `musicAiModel.native.ts` to skip direct `File.copy` for `#` URIs and fall back to `FileSystemLegacy.copyAsync` when `new File(sourceUri).copy(...)` throws.
+
+### IPTV findings
+
+#### TR-I1 - High: Loading timeout and backup stream handoffs to VLC bypass web guard and DRM capability checks
+
+**Severity:** High
+**Status:** Fixed (`activateVlcCandidate` helper guarding web and DRM capability checks)
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`activateVlcCandidate`, channel playback effect, `status === "loading"` timeout, `status === "error"` handler)
+
+`getUnsupportedPlaybackOptionError(selectedChannel, "vlc")` was checked in the final VLC fallback, but omitted in the 15s loading timeout handler (which even triggered `setVlcPlayback` on `Platform.OS === "web"`) and in the non-native backup stream switch.
+
+**Resolution:** Extracted `activateVlcCandidate` enforcing `Platform.OS !== "web"` and `getUnsupportedPlaybackOptionError(channel, "vlc")`, and routed all VLC handoffs (initial non-native load, loading timeout, backup non-native switch, final fallback, and VLC error fallback) through it, plus checking `"native"`/`"web"` capability before backup `player.replace`.
+
+#### TR-I2 - Medium: `onVlcError` forces HTTP/HTTPS backup streams into VLC instead of trying the native player
+
+**Severity:** Medium
+**Status:** Fixed (HTTP/HTTPS backup candidates route back to native `player` with capability check)
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`onVlcError`)
+
+When `onVlcError` advanced to a backup URL in `candidates`, it unconditionally scheduled the next candidate on VLC (`setVlcPlayback`) even when the backup URL was an HTTP/HTTPS stream supported by `expo-video`, without checking `getUnsupportedPlaybackOptionError`.
+
+**Resolution:** `onVlcError` now checks `isNativePlayerUrl(nextUrl)` and `getUnsupportedPlaybackOptionError(selectedChannel, Platform.OS === "web" ? "web" : "native")`, clearing VLC playback and switching back to `player` for supported HTTP/HTTPS candidates before falling back to `activateVlcCandidate`.
+
+#### TR-I3 - Medium: IPTV channel and favourites `FlatList`s disable virtualization inside `ScrollView`
+
+**Severity:** Medium
+**Status:** Fixed (bounded `nestedScrollEnabled` windowed viewports on both lists)
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`Favourites` and `Channels` `FlatList`s, `favoriteListViewport`, `channelListViewport`)
+
+Both `Favourites` and `Channels` `FlatList`s used `scrollEnabled={false}` inside an outer `<ScrollView>`, disabling React Native virtualization and rendering large playlists all at once.
+
+**Resolution:** Replaced `scrollEnabled={false}` on both `FlatList`s with `nestedScrollEnabled`, `initialNumToRender`, `maxToRenderPerBatch`, `windowSize`, and bounded `maxHeight` viewport styles (`favoriteListViewport` / `channelListViewport`) so windowing stays active while preserving the two-column and compact page layout.
+
+#### TR-I4 - Low/Medium: `IPTVCastControls` receives a freshly allocated `streamUrls` array every render
+
+**Severity:** Low/Medium
+**Status:** Fixed (`castStreamUrls` memoized via `useMemo`)
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`castStreamUrls`, `<IPTVCastControls />`)
+
+`IPTVScreen` previously passed `[selectedChannel.url, ...(selectedChannel.fallbackUrls ?? [])]` inline on every render.
+
+**Resolution:** Memoized `castStreamUrls` in `IPTVScreen` with `useMemo` keyed on `selectedChannel` and passed it to `<IPTVCastControls />`.
+
+### Architectural & testing gaps remaining
+
+- **Monolithic screen components (`C1`):** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) remain large screen components.
+- **Native integration & UI test coverage (`RR-17` / `C2`):** Automated Node tests cover pure helpers, M3U/XMLTV parsers, storage chunking/migration, music utility/M3U8 matching, and timeouts, while native `react-native-audio-api` playback/equalizer graphs, Android SAF/DocumentPicker flows, `expo-video`, `VLCPlayer`, and Chromecast receivers remain manual/device-verified.
+
+---
+
+## Fourth-pass re-review - 2026-12-01
+
+This pass reviews the renamed `/Users/preethishchandray.b/Github/wavedeck` project across playback primitives, AI analysis, library startup/import, duplicate resolution, IPTV persistence/refresh, Chromecast controls, and configuration files.
+
+Remediation note (2026-12-01): Fixes for `FR-M1` through `FR-M7` and `FR-I1` through `FR-I3` (plus the `AppState` foreground `withMusicStorageLock` re-entrancy deadlock discovered during remediation) have been implemented in `/Users/preethishchandray.b/Github/wavedeck`. Post-edit automated checks (`npm test`, `npx tsc --noEmit`, `npm run lint`) still need to be run from a terminal inside `/Users/preethishchandray.b/Github/wavedeck` because the agent's shell runner remains bound to the pre-rename `soundroom` working directory.
+
+### Critical & High findings
+
+#### FR-M1 - High (Critical render loop): `AudioStatusBridge` + un-memoized `onAudioStatus` trigger a continuous re-render loop during playback
+
+**Severity:** High
+**Status:** Fixed (`onStatusRef` in `AudioStatusBridge` + `useCallback` and equality guard on `onAudioStatus`)
+
+**Locations:** [PlaybackPrimitives.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/PlaybackPrimitives.tsx):145-167 and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioStatus`)
+
+`AudioStatusBridge` previously included `onStatus` in its `useEffect` dependency array while `App.tsx` passed an un-memoized `onAudioStatus` calling `setPlayback(status)` unconditionally with a new object reference, triggering a continuous re-render loop during playback.
+
+**Resolution:** Stored `onStatus` in `onStatusRef` inside `AudioStatusBridge` so status reporting only triggers on `[currentTime, duration, playing, trackId]`, wrapped `onAudioStatus` in `useCallback`, and guarded `setPlayback` on value changes.
+
+#### FR-M2 - High: Debounced `PLAYBACK_SESSION_KEY` save effect cancels itself on every `playback.currentTime` tick
+
+**Severity:** High
+**Status:** Fixed (`persistPlaybackSession` callback + 250ms change debounce + 10s active-playback interval + background flush)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`persistPlaybackSession`, `AppState`)
+
+The session persistence `useEffect` previously reset a `500ms` timeout on every `playback.currentTime` tick, starving writes during continuous playback.
+
+**Resolution:** Extracted `persistPlaybackSession`, triggered a 250ms debounce only on track/queue/mode/play-state transitions, added a 10s interval while playing, and flushed on backgrounding (`AppState`).
+
+#### FR-I1 - High: Unawaited `cleanupOrphanPersistentChunks` races with `migrateStoredData` writes on startup
+
+**Severity:** High
+**Status:** Fixed (`await cleanupOrphanPersistentChunks(...)` before migration writes)
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`restore`) and [persistentStorage.ts](/Users/preethishchandray.b/Github/wavedeck/src/persistentStorage.ts)
+
+`IPTVScreen` previously launched `cleanupOrphanPersistentChunks` unawaited right before running `await writePersistentValue(...)` for `migrated.writes`.
+
+**Resolution:** Awaited `cleanupOrphanPersistentChunks(...)` before the migration write loop so orphan cleanup completes before new chunks and manifests are written.
+
+### Medium & Low/Medium findings
+
+#### FR-M3 - Medium: `reanalyzeAllTracks` can join a 1-track background `processingPromise` already running in `musicAi.ts`
+
+**Severity:** Medium
+**Status:** Fixed (`waitForCurrent` option in `processPendingMusicAiTracks` + foreground `AppState` lock deadlock fix)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`reanalyzeAllTracks`, `AppState`) and [musicAi.ts](/Users/preethishchandray.b/Github/wavedeck/musicAi.ts) (`processPendingMusicAiTracks`)
+
+`processPendingMusicAiTracks` previously returned any active 1-track `processingPromise` directly to `reanalyzeAllTracks`. In addition, the `AppState` foreground listener previously called `updatePlaylists(...)` (which acquires `withMusicStorageLock`) from inside `withMusicStorageLock`, which could deadlock the shared storage lock queue.
+
+**Resolution:** Added `{ waitForCurrent?: boolean }` to `processPendingMusicAiTracks` and passed `{ waitForCurrent: true }` in `reanalyzeAllTracks`; updated `AppState` to write playlists via `savePlaylists` directly inside the outer `withMusicStorageLock` block.
+
+#### FR-M4 - Medium: `loadLibrary` checks `customArtworkUri` existence without `try/catch` and writes migrations outside `withMusicStorageLock`
+
+**Severity:** Medium
+**Status:** Fixed (`try/catch` around `new File(customArtworkUri).exists` and `withMusicStorageLock` around startup `saveLibrary`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`loadLibrary`)
+
+**Resolution:** Guarded `new File(customArtworkUri).exists` with `try/catch` and wrapped startup `saveLibrary(retainedTracks)` in `withMusicStorageLock`.
+
+#### FR-M5 - Medium: `changeTrackArtwork` omits `copyAsync` fallback and `TrackOptionsSheet` `onRestore` self-races `scanExistingMusicFolder`
+
+**Severity:** Medium
+**Status:** Fixed (`copySourceFileToDestination` in `changeTrackArtwork` + remove conflicting drop-folder request in `onRestore`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`changeTrackArtwork`, `TrackOptionsSheet` `onRestore`)
+
+**Resolution:** Reused `copySourceFileToDestination` in `changeTrackArtwork` (and guarded previous artwork deletion), and updated `TrackOptionsSheet` `onRestore` to invoke `scanExistingMusicFolder()` directly without triggering a conflicting drop-folder scan lock.
+
+#### FR-M6 - Medium: `keepDuplicateTrack` skips `currentTrackRef` sync on paused replacement and leaves duplicate file cleanup unguarded
+
+**Severity:** Medium
+**Status:** Fixed (sync `currentTrackRef` / playback refs + `try/catch` per deleted duplicate file)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`keepDuplicateTrack`)
+
+**Resolution:** Synced `currentTrackRef` and playback refs when replacing a paused duplicate track and wrapped duplicate file deletions in per-file `try/catch`.
+
+#### FR-I2 - Medium: `refreshAll` does not re-check `refreshGenerationRef` after fallback loads before writing storage
+
+**Severity:** Medium
+**Status:** Fixed (re-check `refreshGeneration !== refreshGenerationRef.current` after fallback `Promise.all`)
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`refreshAll`)
+
+**Resolution:** Added `if (refreshGeneration !== refreshGenerationRef.current) return;` immediately after `Promise.all([playlistFallbacks, guideFallbacks])` in `refreshAll`.
+
+#### FR-I3 - Medium: `IPTVCastControls.native.tsx` lacks a cancellation guard in runtime fallback (`tryNextRuntimeCandidate`)
+
+**Severity:** Medium
+**Status:** Fixed (`clientRef`/`channelIdRef` async guards + HTTP/HTTPS candidate filtering)
+
+**Location:** [IPTVCastControls.native.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVCastControls.native.tsx)
+
+**Resolution:** Filtered Chromecast candidates via `isCastableUrl` (HTTP/HTTPS only) and guarded `tryNextRuntimeCandidate` async callbacks against `clientRef.current` / `channelIdRef.current` changes.
+
+#### FR-M7 - Low/Medium: Residual `soundroom` identifiers and unconditional `blurMethod` prop
+
+**Severity:** Low/Medium
+**Status:** Partially resolved (`EqualizerSheet` `blurMethod` gated on Android; legacy storage/package IDs intentionally preserved)
+
+**Locations:** [EqualizerSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx):86, [app.json](/Users/preethishchandray.b/Github/wavedeck/app.json):11, [app.json](/Users/preethishchandray.b/Github/wavedeck/app.json):36, [musicAi.ts](/Users/preethishchandray.b/Github/wavedeck/musicAi.ts):11-13, [musicAiBackground.native.ts](/Users/preethishchandray.b/Github/wavedeck/musicAiBackground.native.ts):10, [audioMetadata.ts](/Users/preethishchandray.b/Github/wavedeck/src/audioMetadata.ts):13, and [webAudioLibrary.ts](/Users/preethishchandray.b/Github/wavedeck/webAudioLibrary.ts):1
+
+**Resolution:** Gated `blurMethod` in `EqualizerSheet.tsx` with `Platform.OS === 'android' ? 'dimezisBlurViewSdk31Plus' : undefined`. Bundle/package IDs and `soundroom.*` storage/DB/artwork keys are intentionally preserved to avoid breaking upgrades or stranding existing local user libraries without an explicit migration plan.
+
+---
+
+## Fifth-pass re-review - 2026-12-01
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` after the `FR-*` fixes and the music import/folder-scan/SAF fixes.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) still could not execute in this session because the agent's shell launcher remained bound to `/Users/preethishchandray.b/Github/soundroom`.
+
+### Verification of prior fixes (by static inspection)
+
+- **Playback & Equalizer (`TR-M1`–`TR-M8`, `FR-M1`–`FR-M2`):** Per-slot equalizer refs (`equalizerSourceA`/`equalizerSourceB`), ref-backed `updateNotification`, in-place `playTrack` restart, `moveTrack` manual-skip recording, `parseLocalDayTimestamp`, `matchM3uLibraryEntry`, `LISTENING_FLUSH_INTERVAL_SECONDS = 30`, `AudioStatusBridge` `onStatusRef` + memoized/equality-guarded `onAudioStatus`, and `persistPlaybackSession` all align cleanly.
+- **Storage Lock & Music Import/Scan (`FR-M3`–`FR-M6`, Android SAF):** Nested `withMusicStorageLock` deadlock in `AppState` is resolved (`savePlaylists` directly inside the lock); `isPickingSystemMediaRef` isolates system picker resume transitions; `listDirectoryEntries` uses `StorageAccessFramework.readDirectoryAsync` for Android `content://` folders so nested subfolders traverse cleanly; `importAudioFiles` resets `unavailable: false` when restoring tracks.
+- **IPTV & Chromecast (`TR-I1`–`TR-I4`, `FR-I1`–`FR-I3`):** `activateVlcCandidate` guards all VLC transitions (`web` and DRM capabilities); `onVlcError` returns supported HTTP/HTTPS backup URLs to `player`; `Favourites` and `Channels` `FlatList`s use virtualized `nestedScrollEnabled` viewports; `castStreamUrls` is memoized; `cleanupOrphanPersistentChunks` is awaited before migration writes; `IPTVCastControls.native.tsx` filters to HTTP/HTTPS and guards async runtime fallbacks with `clientRef`/`channelIdRef`.
+
+### Remaining findings
+
+#### V5-M1 - Medium: Manual `scanExistingMusicFolder` silently skips `ignoredDropSources` and `scanDropFolder` cancels active scans when `ignoredDropSources` updates
+
+**Severity:** Medium
+**Status:** Fixed (`ignoredDropSourcesRef` + manual re-import allowed in `scanExistingMusicFolder`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):578-581, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):3782-3842, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):3999-4136, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4246-4256
+
+- `removeTrack` adds `track.sourceUri` to `ignoredDropSources`. When the user explicitly invokes `scanExistingMusicFolder`, `knownUris = new Set(ignoredDropSources)` skipped removed tracks silently instead of allowing explicit manual re-import.
+- `scanDropFolder`'s `useEffect` included `ignoredDropSources` in its dependency array, so removing a track during an active drop-folder scan set `active = false` on the running scan.
+
+**Resolution:** Added `ignoredDropSourcesRef` synced with `ignoredDropSources` (and updated synchronously on restore/remove) so `scanDropFolder` reads `ignoredDropSourcesRef.current` without depending on `ignoredDropSources`. Removed `ignoredDropSources` filtering from `scanExistingMusicFolder` (which now filters only currently available tracks in `tracksRef.current`) and prunes manually re-imported URIs from `ignoredDropSources`.
+
+#### V5-M2 - Medium: `listDirectoryEntries` falls through to synchronous `directory.list()` even after a 15s SAF timeout
+
+**Severity:** Medium
+**Status:** Fixed (timeout rejects fallthrough)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):281-289
+
+If `StorageAccessFramework.readDirectoryAsync(directory.uri)` rejected with a timeout (`Reading folder contents timed out.`), the `catch (safError)` block logged a warning and fell through to `directory.list()` synchronously on the JS thread instead of yielding the timeout error for that directory.
+
+**Resolution:** In `listDirectoryEntries`, `catch (safError)` now yields `{ error: errorMessage(safError) }` and returns immediately when `safError` is a timeout error instead of calling synchronous `directory.list()`.
+
+#### V5-M3 - Low/Medium: Progress counters (`found` vs `processed`) diverge in `scanExistingMusicFolder` when skipping already-imported files
+
+**Severity:** Low/Medium
+**Status:** Fixed (available-track pre-filter + unreported batch reconciliation)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):3782-3832 and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):5813-5822
+
+`onFound` counted all audio assets encountered during traversal (including ones already in the library), whereas `onProgress` inside `importAudioFiles` only incremented `processed` for newly imported or unavailable tracks, leaving progress indicators skewed on re-scans.
+
+**Resolution:** `scanExistingMusicFolder` now pre-populates `knownUris` from currently available tracks (`!track.unavailable`) in `tracksRef.current` inside `shouldSkipUri`, and `onBatch` reconciles any batch items not reported through `onProgress` in `finally` so `processed` stays aligned with `found`.
+
+#### V5-M4 - Low/Medium: Duplicate review modal allows double-tapping `KEEP` on the same group
+
+**Severity:** Low/Medium
+**Status:** Fixed (in-flight group key lock + disabled button state)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):488-491, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4582-4698, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):6204-6230
+
+`keepDuplicateTrack` ran asynchronously without locking the target duplicate group or disabling `KEEP` while pending, allowing rapid double-taps to start concurrent merges and file deletions for the same group.
+
+**Resolution:** Added `resolvingDuplicateKeysRef` and `resolvingDuplicateGroupKeys` keyed by `group.map((track) => track.id).join('|')`, ignoring concurrent presses until `finally`, filtering resolved groups by `groupKey`, and disabling the modal `KEEP` `Pressable` while pending.
+
+#### V5-I1 - Low/Medium: `IPTVScreen` `refreshAll` does not re-check `refreshGenerationRef` right before storage writes / state commit
+
+**Severity:** Low/Medium
+**Status:** Fixed (`refreshGenerationRef` re-checked before writes and commits)
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1170-1230
+
+`refreshAll` re-checked `refreshGeneration !== refreshGenerationRef.current` after fallback loads, but did not re-check after `serializePlaylistSources` / `writePersistentValue` before writing playlists/guides or updating `loadedSources`/`loadedGuides`/`error`. Concurrent `addSource`/`removeSource` calls during async serialization/writes could therefore still interleave.
+
+**Resolution:** Added `if (refreshGeneration !== refreshGenerationRef.current) return;` guards immediately before and after both `writePersistentValue` calls in `refreshAll`, as well as immediately before `setLoadedSources`/`setLoadedGuides`/`setError`.
+
+---
+
+Note: All `V5-*` fixes were verified by static code inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Sixth-pass re-review - 2026-12-01
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across both the Music Player and IPTV subsystems after all `V5-*` fixes were applied.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) still could not run in this session because the shell launcher remained bound to the pre-rename path `/Users/preethishchandray.b/Github/soundroom`.
+
+### Verification of `V5-*` fixes (by static inspection)
+
+- **Folder scan & SAF traversal (`V5-M1`, `V5-M2`, `V5-M3`):** `ignoredDropSourcesRef` isolates active drop-folder scans from track deletion, `scanExistingMusicFolder` pre-filters currently available tracks rather than ignored sources and reconciles unreported `onBatch` counts in `finally`, and `listDirectoryEntries` returns timeout errors immediately instead of falling back to synchronous `directory.list()`.
+- **Duplicate review lock (`V5-M4`):** `resolvingDuplicateKeysRef` and `resolvingDuplicateGroupKeys` prevent double-tap merges on the same group and disable `KEEP` while pending.
+- **IPTV refresh race (`V5-I1`):** `refreshAll` re-checks `refreshGeneration !== refreshGenerationRef.current` before and after both `writePersistentValue` calls and before state commits.
+
+### Remaining findings
+
+#### V6-M1 - Medium: Stopping playback via `removeQueueTrack`, `removeTrack`, or `onAudioError` leaves stale `currentTrackRef`, playback refs, and active crossfade timers
+
+**Severity:** Medium
+**Status:** Fixed (shared `cancelPendingCrossfade` + `clearCurrentPlayback` helpers)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):744-759, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2063-2101, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2255-2285, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2816-2860, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4284-4292, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4662-4666
+
+**Resolution:** Extracted `cancelPendingCrossfade` and `clearCurrentPlayback` in [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) and switched `playTrack`, `removeQueueTrack`, `onAudioError`, `removeTrack`, and `keepDuplicateTrack` to use them, resetting `currentTrackRef`, `incomingTrackRef`, active crossfade timers/slots, and playback timing refs together (with `removeQueueTrack` reading `activeAudioSlotRef.current` and `currentTrackRef.current`).
+
+#### V6-M2 - Medium: `changeTrackArtwork` and `importM3u8` omit the `isPickingSystemMediaRef` guard
+
+**Severity:** Medium
+**Status:** Fixed (`isPickingSystemMediaRef` wrapped in `try/finally`)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):1814-1817, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4150-4161, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4496-4507
+
+**Resolution:** Wrapped `DocumentPicker.getDocumentAsync(...)` in `changeTrackArtwork` and `importM3u8` with `isPickingSystemMediaRef.current = true` / `finally { isPickingSystemMediaRef.current = false; }` so returning from the OS picker does not trigger background folder scans.
+
+#### V6-M3 - Medium: IPTV source and guide mutations (`addSource`, `removeSource`, `removeGuide`) are unserialized and race across async writes
+
+**Severity:** Medium
+**Status:** Fixed (queued functional updates via `sourceWriteQueueRef` / `guideWriteQueueRef`)
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):282-285, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):372-419, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1227-1273, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1468-1495, and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1516-1565
+
+**Resolution:** Replaced unsynchronized `persistSources`/`persistGuideSources` writes with serialized `updatePersistedSources` and `updatePersistedGuideSources` transforms chained on `sourceWriteQueueRef` / `guideWriteQueueRef`, and routed `refreshAll`'s storage writes through the same queues with `refreshGenerationRef` guards.
+
+#### V6-M4 - Low/Medium: Startup `loadLibrary` skips persistence when only `unavailable` state or cleared `customArtworkUri` changed
+
+**Severity:** Low/Medium
+**Status:** Fixed (`libraryChanged` checks availability and custom artwork changes)
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):1717-1731
+
+**Resolution:** Indexed `validTracks` by ID in `savedTracksById` and updated `libraryChanged` to compare `track.uri`, `track.customArtworkUri`, `track.unavailable === true`, and `track.unavailableReason` so restored tracks and cleared custom artwork persist cleanly on startup.
+
+#### V6-M5 - Low/Medium: Progress counter drift and unhandled batch error in `importMusicFolder` / `scanDropFolder`
+
+**Severity:** Low/Medium
+**Status:** Fixed (available-track `shouldSkipUri` + `try/catch/finally` reconciliation)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):3687-3730 and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4052-4110
+
+**Resolution:** Updated `importMusicFolder` to pre-filter available track URIs in `shouldSkipUri` and wrap `onBatch` in `try/catch/finally` so per-batch failures are counted and progress still advances cleanly. Updated `scanDropFolder`'s `onBatch` to reconcile unreported/skipped items in `finally`.
+
+#### V6-I1 - Low: `IPTVScreen` `retryPlayback` retries only the last failed VLC fallback instead of restarting from primary candidate
+
+**Severity:** Low
+**Status:** Fixed (`retryPlayback` resets candidate chain to index `0`)
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):979-1022
+
+**Resolution:** Updated `retryPlayback` to reset retry counters and restart from `selectedChannel.url` (`streamIndexRef.current = 0`), returning to native HTTP/HTTPS playback (and clearing VLC state) when `selectedChannel.url` is natively supported or restarting VLC on candidate `0` otherwise.
+
+---
+
+Note: All `V6-*` fixes were applied and checked by static inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Seventh-pass re-review - 2026-12-01
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across music playback, session restore, library/folder watchers, metadata updates, IPTV persistence, build plugins, and tests after the `V6-*` fixes.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) could not execute in this session because the shell launcher remained bound to the pre-rename path `/Users/preethishchandray.b/Github/soundroom`.
+
+### Verification of `V6-*` fixes (by static inspection)
+
+- **Playback teardown & refs (`V6-M1`):** `cancelPendingCrossfade` and `clearCurrentPlayback` consistently reset active track refs, crossfade timers, and playback progress across queue removal, library removal, duplicate consolidation, and fatal playback errors.
+- **Picker resume guard (`V6-M2`):** `changeTrackArtwork` and `importM3u8` guard `DocumentPicker.getDocumentAsync` with `isPickingSystemMediaRef`.
+- **IPTV source serialization & retry reset (`V6-M3`, `V6-I1`):** `updatePersistedSources` and `updatePersistedGuideSources` serialize mutations alongside `refreshAll`, and `retryPlayback` restarts from `selectedChannel.url`.
+- **Startup diff & folder progress (`V6-M4`, `V6-M5`):** `loadLibrary` checks availability and cleared custom artwork changes, `importMusicFolder` isolates batch errors and pre-filters available URIs, and `scanDropFolder` reconciles skipped items in `finally`.
+
+### Remaining findings
+
+#### V7-M1 - Medium: Automatic watcher, interval, and `AppState` scans trigger manual-scan UI and notices
+
+**Severity:** Medium
+**Status:** Fixed (`manualDropFolderScanPendingRef` isolates manual `"Scan folder now"` triggers)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):573, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4055-4068, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):5986-5995
+
+**Resolution:** Replaced `handledDropFolderScanRequest` with `manualDropFolderScanPendingRef`, set only from `"Scan folder now"` (and preserved across lock requeues), so automatic `AppState`, directory-watcher, and polling-interval triggers run silently unless songs are added or errors occur.
+
+#### V7-M2 - Medium: Startup session restore position is clobbered before `onAudioLoad` by initial `AudioStatusBridge` event and unsynced refs
+
+**Severity:** Medium
+**Status:** Fixed (synchronous restore refs + pre-load zero-status guard)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2060-2090 and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2467-2481
+
+**Resolution:** Populated `activeAudioSlotRef.current`, `currentTrackRef.current`, `playbackCurrentTimeRef.current`, `playbackDurationRef.current`, and `playbackPlayingRef.current` synchronously during session restore, and updated `onAudioStatus` to ignore pre-load `{ currentTime: 0, playing: false }` ticks while `restoredPositionRef.current !== null` (only updating `duration` if `duration > 0`).
+
+#### V7-M3 - Low/Medium: Editing metadata or artwork on the playing track leaves stale snapshots in `currentTrack`, `playbackQueue`, and notification controls
+
+**Severity:** Low/Medium
+**Status:** Fixed (shared `syncActiveTrackSnapshots` helper)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):1993-2026, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4274-4285, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4316-4326, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4856-4895
+
+**Resolution:** Added `syncActiveTrackSnapshots(updatedTracks)` and invoked it after `updateLibrary` in `changeTrackArtwork`, `clearTrackArtwork`, and `saveMetadataEditor`, updating `playbackQueue`, `currentTrack`, `incomingTrack`, and active playback notification metadata immediately.
+
+---
+
+Note: All `V7-*` fixes were applied and checked by static inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Eighth-pass re-review - 2026-12-01
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across `App.tsx`, `scripts/build-apk-local.sh`, `scripts/build-sidestore-ipa.sh`, and `IPTVScreen.tsx` after the `V7-*` fixes.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) could not execute in this session because the shell launcher remained bound to `/Users/preethishchandray.b/Github/soundroom`.
+
+### Verification of `V7-*` fixes (by static inspection)
+
+- **Manual vs automatic folder scans (`V7-M1`):** `manualDropFolderScanPendingRef` isolates `"Scan folder now"` UI progress and completion notices from automatic watcher/interval/resume triggers.
+- **Session restore & snapshot sync (`V7-M2`, `V7-M3`):** Session restore populates all active playback refs synchronously, `onAudioStatus` ignores pre-load `0:00` paused ticks during restore, and `syncActiveTrackSnapshots` keeps `playbackQueue`, `currentTrack`, and active playback notifications synced on metadata/artwork updates.
+- **Build scripts (`scripts/build-apk-local.sh`, `scripts/build-sidestore-ipa.sh`):** Clean strict bash (`set -euo pipefail`), prerequisite checks, and temp packaging cleanup traps.
+
+### Remaining findings
+
+#### V8-M1 - Medium: `AppState` `'active'` bypasses `dropFolderScanLockRef`, aborting active drop-folder scans
+
+**Severity:** Medium
+**Status:** Fixed (shared `requestDropFolderScan` lock/queue helper)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):576-583, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):1829-1832, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4063-4080
+
+**Resolution:** Extracted `requestDropFolderScan` (checking `!dropFolderScanLockRef.current` before incrementing `dropFolderScanRequest`, otherwise setting `dropFolderScanQueuedRef.current = true`) and shared it across `AppState` `'active'`, `Directory.watch`, and the 5-minute interval so foreground resumes queue instead of aborting active scans.
+
+#### V8-M2 - Low/Medium: Pre-load `seekTo` / `togglePlayback` does not clear `restoredPositionRef`
+
+**Severity:** Low/Medium
+**Status:** Fixed (`restorePlayOnLoadRef` + `seekTo`/`playTrack`/`clearCurrentPlayback` restore sync)
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):455-456, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2139-2190, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2431-2462, [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):2726-2758, and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx):4773-4789
+
+**Resolution:** Added `restorePlayOnLoadRef` and updated `seekTo` (keeping `restoredPositionRef` synced and updating `playback.currentTime`), `togglePlayback` (tracking user Play/Pause intent prior to `onAudioLoad`), `playTrack` (clearing restore state unless `{ preserveRestore: true }` is passed by `keepDuplicateTrack`), `clearCurrentPlayback`, and `onAudioLoad` so pre-load seeks and play/pause actions are respected once audio loads.
+
+---
+
+Note: All `V8-*` fixes were applied and checked by static inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Ninth-pass re-review - 2026-12-01
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across music playback/restore, folder watchers, and IPTV player/fallback transitions after the `V8-*` fixes.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) could not run in this session because the shell launcher remained bound to `/Users/preethishchandray.b/Github/soundroom`.
+
+### Verification of `V8-*` fixes (by static inspection)
+
+- **Foreground scan locking (`V8-M1`):** `requestDropFolderScan` shares `!dropFolderScanLockRef.current` / `dropFolderScanQueuedRef` gating across `AppState` `'active'`, `Directory.watch`, and the 5-minute interval without interrupting running scans.
+- **Pre-load restore interaction (`V8-M2`):** `restorePlayOnLoadRef`, `seekTo`, `togglePlayback`, `playTrack` (`preserveRestore`), `clearCurrentPlayback`, and `onAudioLoad` consistently keep pre-load seeks and Play/Pause intent in sync across startup restore and duplicate merges.
+
+### Remaining findings
+
+#### V9-I1 - Medium: Non-HTTP IPTV channels (`rtmp://`/`srt://`) with an HTTP/HTTPS fallback URL revert back to broken VLC primary playback
+
+**Severity:** Medium
+**Status:** Open
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):499-513, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):712-725, and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1015-1038
+
+- When a channel's primary URL is `rtmp://` or `srt://` (`!isNativePlayerUrl(selectedChannel.url)`) and has an HTTP/HTTPS entry in `fallbackUrls`, VLC starts on candidate `0`. When that primary fails, `onVlcError` (`1015-1037`) sees `isNativePlayerUrl(nextUrl)` is `true`, clears `setVlcPlayback(null)`, calls `player.replace(...)`, and starts native playback.
+- However, `isUsingVlc` (`499-504`) and `vlcStreamUrl` (`505-513`) only check `!isNativePlayerUrl(selectedChannel.url)` when `vlcPlayback` is `null`. After `setVlcPlayback(null)`, `isUsingVlc` remains `true`, `vlcStreamUrl` reverts to `selectedChannel.url` (the broken `rtmp://`/`srt://` URL), and the effect at `712-725` immediately pauses `player` while `VlcStreamPlayer` mounts with the broken primary stream again.
+
+**Expected behavior:** Track explicit native fallback overrides (or a unified `{ channelId, mode: 'vlc' | 'native', url, candidateIndex }` state) so switching to an HTTP/HTTPS fallback from an `rtmp://`/`srt://` channel keeps `isUsingVlc === false`, renders `VideoView`, and plays the fallback stream natively.
+
+#### V9-I2 - Low/Medium: Background `refreshAll()` restarts a paused native IPTV stream
+
+**Severity:** Low/Medium
+**Status:** Open
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):669-787 and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1761-1771
+
+- The playback `useEffect` (`669-787`) depends on the `selectedChannel` object reference (`784`). Whenever `refreshAll()` finishes and calls `setLoadedSources(...)`, `selectedChannel` becomes a new object with the same `selectedSourceKey`.
+- Because `loadedSourceKeyRef.current === selectedSourceKey` (`712`), line `717` unconditionally calls `player.play()`, unpausing a native IPTV channel even if the user had tapped Pause (`1767`).
+
+**Expected behavior:** Track user-requested native play/pause state (similar to `vlcDesiredPlayingRef`) and only call `player.play()` on `selectedSourceKey` unchanged re-runs when playback is supposed to be active (e.g. tab became `active`, stopped casting, or user didn't pause).

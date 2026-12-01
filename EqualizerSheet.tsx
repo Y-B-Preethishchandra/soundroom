@@ -1,6 +1,6 @@
 import Slider from '@react-native-community/slider';
 import { useMemo } from 'react';
-import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { BlurView } from 'expo-blur';
 import GlassSurface from './GlassSurface';
 import { THEME_COLORS } from './theme';
@@ -83,7 +83,7 @@ export default function EqualizerSheet({
     >
       <View style={styles.overlay}>
         <BlurView
-          blurMethod="dimezisBlurViewSdk31Plus"
+          blurMethod={Platform.OS === 'android' ? 'dimezisBlurViewSdk31Plus' : undefined}
           intensity={24}
           pointerEvents="none"
           style={StyleSheet.absoluteFill}

@@ -9,9 +9,11 @@ import {
 import { guideChannelMatches, normalizeGuideIdentity, parseXmltv } from "../src/guide";
 import {
   finalizeM3uEntries,
+  getUnsupportedPlaybackOptionError,
   parseM3u,
   parseM3uEntries,
   parseM3uWithDiagnostics,
+  resolveDrmType,
 } from "../src/playlist";
 import { splitM3uIntoChunks } from "../src/playlistChunks";
 
@@ -281,4 +283,21 @@ test("XMLTV guide parses timezone-less dates using the device local timezone", (
   assert.equal(guide.programmes.length, 1);
   const expected = new Date(2026, 11, 1, 16, 0, 0).getTime();
   assert.equal(guide.programmes[0].start, expected);
+});
+
+test("M3U parser maps Kodi adaptive DRM license properties and checks target capabilities", () => {
+  const [widevineChannel] = parseM3u(
+    '#EXTM3U\n#EXTINF:-1,Widevine Channel\n#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha\n#KODIPROP:inputstream.adaptive.license_key=https://example.com/wv\nhttps://example.com/live.mpd',
+    "source-1",
+  );
+  assert.equal(resolveDrmType(widevineChannel.playbackOptions?.drm?.method), "widevine");
+  assert.equal(getUnsupportedPlaybackOptionError(widevineChannel, "native"), null);
+  assert.match(getUnsupportedPlaybackOptionError(widevineChannel, "vlc") ?? "", /VLC fallback/);
+  assert.match(getUnsupportedPlaybackOptionError(widevineChannel, "web") ?? "", /web player/);
+
+  const [unknownDrmChannel] = parseM3u(
+    '#EXTM3U\n#EXTINF:-1,Custom DRM\n#KODIPROP:inputstream.adaptive.license_type=custom.drm\n#KODIPROP:license_key=https://example.com/lic\nhttps://example.com/live.m3u8',
+    "source-1",
+  );
+  assert.match(getUnsupportedPlaybackOptionError(unknownDrmChannel, "native") ?? "", /unsupported DRM/);
 });

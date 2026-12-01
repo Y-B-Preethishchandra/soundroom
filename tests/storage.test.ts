@@ -9,8 +9,10 @@ import {
   STORAGE_SCHEMA_KEY,
   STORAGE_SCHEMA_VERSION,
   migrateStoredData,
+  validateSerializedStorageSize,
 } from "../src/storage";
 import {
+  cleanupOrphanPersistentChunks,
   readPersistentValue,
   writePersistentValue,
 } from "../src/persistentStorage";
@@ -36,6 +38,10 @@ class MemoryStorage {
 
   async multiRemove(keys: readonly string[]): Promise<void> {
     for (const key of keys) this.values.delete(key);
+  }
+
+  async getAllKeys(): Promise<readonly string[]> {
+    return [...this.values.keys()];
   }
 }
 
@@ -125,5 +131,21 @@ test("legacy IPTV values remain readable and incomplete chunk data fails clearly
   await assert.rejects(
     readPersistentValue(storage, PLAYLISTS_KEY),
     /Saved data .* is incomplete/,
+  );
+});
+
+test("startup orphan chunk cleanup removes unreferenced chunks and enforces size limits", async () => {
+  const storage = new MemoryStorage();
+  await writePersistentValue(storage, PLAYLISTS_KEY, "x".repeat(300_000));
+  storage.values.set(`${PLAYLISTS_KEY}:chunk:stale-rev:0`, "orphan-data");
+
+  const removed = await cleanupOrphanPersistentChunks(storage, [PLAYLISTS_KEY]);
+  assert.equal(removed, 1);
+  assert.equal(storage.values.has(`${PLAYLISTS_KEY}:chunk:stale-rev:0`), false);
+  assert.equal(await readPersistentValue(storage, PLAYLISTS_KEY), "x".repeat(300_000));
+
+  assert.throws(
+    () => validateSerializedStorageSize("x".repeat(101), "Saved playlists", 100),
+    /exceed the local storage limit/,
   );
 });

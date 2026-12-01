@@ -138,14 +138,23 @@ function createGeneratedPlaylists(
   ];
 }
 
-export function processPendingMusicAiTracks(
+export async function processPendingMusicAiTracks(
   maximumTracks = 1,
+  options?: { waitForCurrent?: boolean },
 ): Promise<MusicAiProcessingResult> {
-  if (processingPromise) return processingPromise;
-  processingPromise = processPendingMusicAiTracksInternal(maximumTracks).finally(() => {
-    processingPromise = null;
+  if (processingPromise) {
+    if (!options?.waitForCurrent) return processingPromise;
+    while (processingPromise) {
+      await processingPromise.catch(() => undefined);
+    }
+  }
+  const currentRun = processPendingMusicAiTracksInternal(maximumTracks).finally(() => {
+    if (processingPromise === currentRun) {
+      processingPromise = null;
+    }
   });
-  return processingPromise;
+  processingPromise = currentRun;
+  return currentRun;
 }
 
 async function processPendingMusicAiTracksInternal(

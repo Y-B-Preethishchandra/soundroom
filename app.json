@@ -43,6 +43,7 @@
       "./plugins/with-min-sdk",
       "./plugins/with-workmanager-proguard",
       "./plugins/with-android-tv",
+      "./plugins/with-android-network",
       [
         "react-native-audio-api",
         {

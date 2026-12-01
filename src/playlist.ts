@@ -35,6 +35,43 @@ export type Channel = {
 const MAX_PLAYLIST_CHARS = 3_000_000;
 const MAX_FALLBACK_STREAMS = 3;
 
+export type SupportedDrmType =
+  | "fairplay"
+  | "widevine"
+  | "playready"
+  | "clearkey";
+
+export function resolveDrmType(
+  method?: string,
+): SupportedDrmType | undefined {
+  const normalized = method?.toUpperCase() ?? "";
+  if (normalized.includes("FAIRPLAY")) return "fairplay";
+  if (normalized.includes("WIDEVINE")) return "widevine";
+  if (normalized.includes("PLAYREADY")) return "playready";
+  if (normalized.includes("CLEARKEY")) return "clearkey";
+  return undefined;
+}
+
+export function getUnsupportedPlaybackOptionError(
+  channel: Pick<Channel, "playbackOptions">,
+  target: "native" | "vlc" | "web",
+): string | null {
+  const drm = channel.playbackOptions?.drm;
+  const hasDrm = Boolean(drm?.licenseUri || drm?.method || drm?.keyUri);
+  if (!hasDrm) return null;
+
+  if (target === "vlc") {
+    return "VLC fallback does not support DRM-protected streams.";
+  }
+  if (target === "web") {
+    return "DRM-protected streams from playlist directives are not supported in the web player.";
+  }
+  if (drm?.licenseUri && !resolveDrmType(drm.method)) {
+    return `This stream requires an unsupported DRM scheme (${drm.method ?? "unknown"}).`;
+  }
+  return null;
+}
+
 export type ParsedM3u = {
   channels: Channel[];
   invalidStreams: number;
@@ -46,12 +83,10 @@ export type ParsedM3uEntry = Omit<
 > & { rawUrl: string };
 
 function normalizeIdentity(value: string | undefined): string {
-  "worklet";
   return value?.normalize("NFKC").trim().toLowerCase() ?? "";
 }
 
 function stableHash(value: string): string {
-  "worklet";
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index += 1) {
     hash ^= value.charCodeAt(index);
@@ -63,7 +98,6 @@ function stableHash(value: string): string {
 function channelVariantKey(
   channel: Pick<Channel, "sourceId" | "tvgId" | "name" | "group">,
 ): string {
-  "worklet";
   const tvgId = normalizeIdentity(channel.tvgId);
   return tvgId
     ? `source:${normalizeIdentity(channel.sourceId)}|id:${tvgId}`
@@ -73,7 +107,6 @@ function channelVariantKey(
 }
 
 function findTitleSeparator(line: string): number {
-  "worklet";
   let insideQuotes = false;
   for (let index = 0; index < line.length; index += 1) {
     if (line[index] === '"') insideQuotes = !insideQuotes;
@@ -98,7 +131,6 @@ export function validateHttpUrl(value: string): string {
 }
 
 export function validateStreamUrl(value: string): string {
-  "worklet";
   let parsed: URL;
   if (/[\u0000-\u0020\u007f]/.test(value)) {
     throw new Error("Stream URLs cannot contain spaces or control characters.");
@@ -138,7 +170,6 @@ export function parseM3uWithDiagnostics(
   sourceId: string,
   baseUrl?: string,
 ): ParsedM3u {
-  "worklet";
   if (contents.length > MAX_PLAYLIST_CHARS) {
     throw new Error("This playlist is too large to import (maximum 3 MB).");
   }
@@ -155,7 +186,6 @@ export function parseM3uWithDiagnostics(
 export function parseM3uEntries(
   contents: string,
 ): { entries: ParsedM3uEntry[]; invalidStreams: number } {
-  "worklet";
   const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
   const entries: ParsedM3uEntry[] = [];
   let pending: Omit<ParsedM3uEntry, "rawUrl" | "streamError"> | undefined;
@@ -258,7 +288,15 @@ export function parseM3uEntries(
         if (key === "inputstreamaddon") {
           pendingPlaybackOptions ??= {};
           pendingPlaybackOptions.inputstreamAddon = value;
-        } else if (key === "license_key" || key === "license-key") {
+        } else if (key === "inputstream.adaptive.license_type") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.drm ??= {};
+          pendingPlaybackOptions.drm.method = value;
+        } else if (
+          key === "license_key" ||
+          key === "license-key" ||
+          key === "inputstream.adaptive.license_key"
+        ) {
           pendingPlaybackOptions ??= {};
           pendingPlaybackOptions.drm ??= {};
           pendingPlaybackOptions.drm.licenseUri = value;
@@ -301,7 +339,6 @@ export function finalizeM3uEntries(
   baseUrl: string | undefined,
   invalidStreams: number,
 ): ParsedM3u {
-  "worklet";
   const channels: Omit<Channel, "id" | "sourceId" | "fallbackUrls">[] = [];
   for (const { rawUrl, streamError, ...entry } of entries) {
     if (streamError) {
@@ -337,7 +374,6 @@ export function finalizeM3uChannels(
   sourceId: string,
   invalidStreams: number,
 ): ParsedM3u {
-  "worklet";
   const identityCounts = new Map<string, number>();
   const channelsWithIds = channels.map((channel) => {
     const channelWithSource = { ...channel, sourceId };

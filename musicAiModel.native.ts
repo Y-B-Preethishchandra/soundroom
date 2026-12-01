@@ -1,4 +1,5 @@
 import { File, Paths } from 'expo-file-system';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
 import { decodeAudioData } from 'react-native-audio-api';
 import { loadTensorflowModel, type TfliteModel } from 'react-native-fast-tflite';
 
@@ -114,6 +115,21 @@ async function analyzeAudioInput(input: string | ArrayBuffer): Promise<MusicAiTa
   );
 }
 
+async function stageContentAudioToFile(sourceUri: string, destination: File): Promise<void> {
+  if (!sourceUri.includes('#')) {
+    try {
+      await new File(sourceUri).copy(destination);
+      return;
+    } catch {
+      // Fall back to legacy FileSystem copy when SAF content:// providers omit OpenableColumns.DISPLAY_NAME.
+    }
+  }
+  await FileSystemLegacy.copyAsync({
+    from: sourceUri,
+    to: destination.uri,
+  });
+}
+
 export async function analyzeAudio(input: string | ArrayBuffer): Promise<MusicAiTag[]> {
   if (typeof input !== 'string' || !input.startsWith('content://')) {
     return analyzeAudioInput(input);
@@ -124,7 +140,7 @@ export async function analyzeAudio(input: string | ArrayBuffer): Promise<MusicAi
     `wavedeck-ai-${Date.now()}-${temporaryAnalysisFileId++}.audio`,
   );
   try {
-    await new File(input).copy(temporaryFile);
+    await stageContentAudioToFile(input, temporaryFile);
     return await analyzeAudioInput(temporaryFile.uri);
   } finally {
     if (temporaryFile.exists) temporaryFile.delete();

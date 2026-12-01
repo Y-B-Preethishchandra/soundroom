@@ -127,3 +127,40 @@ export async function writePersistentValue(
     if (orphanKeys.length > 0) await storage.multiRemove(orphanKeys);
   }
 }
+
+/**
+ * Removes stale chunk keys left behind if an earlier chunked write was
+ * interrupted before its cleanup step ran.
+ */
+export async function cleanupOrphanPersistentChunks(
+  storage: KeyValueStorage,
+  keys: readonly string[],
+): Promise<number> {
+  if (!storage.getAllKeys || keys.length === 0) return 0;
+
+  const allKeys = await storage.getAllKeys();
+  const activeChunkKeys = new Set<string>();
+  const prefixes = keys.map((key) => `${key}:chunk:`);
+
+  for (const key of keys) {
+    try {
+      const value = await storage.getItem(key);
+      const manifest = getManifest(key, value);
+      if (!manifest) continue;
+      for (const chunkKey of chunkKeys(key, manifest)) {
+        activeChunkKeys.add(chunkKey);
+      }
+    } catch {
+      // Leave chunks untouched if the manifest itself cannot be parsed.
+    }
+  }
+
+  const orphanKeys = allKeys.filter((candidate) =>
+    prefixes.some((prefix) => candidate.startsWith(prefix)) &&
+    !activeChunkKeys.has(candidate)
+  );
+  if (orphanKeys.length > 0) {
+    await storage.multiRemove(orphanKeys);
+  }
+  return orphanKeys.length;
+}

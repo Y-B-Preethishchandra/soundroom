@@ -380,11 +380,11 @@ index 0000000..1c983fc
 Binary files /dev/null and b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release-mergeJavaRes/merge-state differ
 diff --git a/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/mergeReleaseResources/compile-file-map.properties b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/mergeReleaseResources/compile-file-map.properties
 new file mode 100644
-index 0000000..f8497f3
+index 0000000..ded9ae9
 --- /dev/null
 +++ b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/mergeReleaseResources/compile-file-map.properties
 @@ -0,0 +1,414 @@
-+#Tue Dec 01 20:06:24 IST 2026
++#Tue Dec 01 21:27:22 IST 2026
 +com.yuanzhou.vlc.react-native-vlc-media-player-appcompat-1.7.0-0\:/anim/abc_fade_in.xml=/Users/preethishchandray.b/Github/soundroom/node_modules/react-native-vlc-media-player/android/build/intermediates/merged_res/release/mergeReleaseResources/anim/abc_fade_in.xml
 +com.yuanzhou.vlc.react-native-vlc-media-player-appcompat-1.7.0-0\:/anim/abc_fade_out.xml=/Users/preethishchandray.b/Github/soundroom/node_modules/react-native-vlc-media-player/android/build/intermediates/merged_res/release/mergeReleaseResources/anim/abc_fade_out.xml
 +com.yuanzhou.vlc.react-native-vlc-media-player-appcompat-1.7.0-0\:/anim/abc_grow_fade_in_from_bottom.xml=/Users/preethishchandray.b/Github/soundroom/node_modules/react-native-vlc-media-player/android/build/intermediates/merged_res/release/mergeReleaseResources/anim/abc_grow_fade_in_from_bottom.xml
@@ -15610,11 +15610,11 @@ index 0000000..dade011
 \ No newline at end of file
 diff --git a/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/packageReleaseResources/compile-file-map.properties b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/packageReleaseResources/compile-file-map.properties
 new file mode 100644
-index 0000000..b5f2e65
+index 0000000..ed84a60
 --- /dev/null
 +++ b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/packageReleaseResources/compile-file-map.properties
 @@ -0,0 +1 @@
-+#Tue Dec 01 20:05:29 IST 2026
++#Tue Dec 01 21:26:18 IST 2026
 diff --git a/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/packageReleaseResources/merged.dir/values/values.xml b/node_modules/react-native-vlc-media-player/android/build/intermediates/incremental/release/packageReleaseResources/merged.dir/values/values.xml
 new file mode 100644
 index 0000000..c3c5af1

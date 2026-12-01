@@ -77,7 +77,14 @@ const TAG_ALIAS_LABELS = new Map(
     aliases.map((alias) => [alias.toLowerCase(), label] as const),
   ),
 );
-const metadataReaders = new WeakMap<Blob, ExpoFileReader>();
+const metadataReaders = new WeakMap<object, ExpoFileReader>();
+
+function isReadableAudioFile(file: unknown): file is File | Blob {
+  return (
+    file instanceof File ||
+    (typeof Blob !== 'undefined' && file instanceof Blob)
+  );
+}
 
 class ExpoFileReader extends MediaFileReader {
   private file: File | Blob;
@@ -87,7 +94,7 @@ class ExpoFileReader extends MediaFileReader {
 
   constructor(file: unknown) {
     super(file);
-    if (!(file instanceof Blob)) {
+    if (!isReadableAudioFile(file)) {
       throw new Error('The audio file is not available for metadata reading.');
     }
     this.file = file;
@@ -177,20 +184,33 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function fallbackTrackMetadata(
-  file: Blob,
+  file: Blob | File,
   fallback: Pick<Track, 'title' | 'artist'>,
+  metadataLoaded = true,
 ): TrackMetadata {
+  let fileSize = 0;
+  let mimeType: string | null = null;
+  try {
+    fileSize = file.size ?? 0;
+  } catch {
+    fileSize = 0;
+  }
+  try {
+    mimeType = file.type || null;
+  } catch {
+    mimeType = null;
+  }
   const metadata: Record<string, string> = {
     Title: fallback.title,
     Artist: fallback.artist,
-    'File size': formatFileSize(file.size),
+    ...(fileSize > 0 ? { 'File size': formatFileSize(fileSize) } : {}),
   };
-  if (file.type) metadata['MIME type'] = file.type;
+  if (mimeType) metadata['MIME type'] = mimeType;
   return {
     ...fallback,
     metadata,
-    metadataVersion: TRACK_METADATA_VERSION,
-    metadataLoaded: true,
+    metadataVersion: metadataLoaded ? TRACK_METADATA_VERSION : 0,
+    metadataLoaded,
   };
 }
 
@@ -226,7 +246,7 @@ export async function saveTrackArtwork(
   const imageFile = new File(directory, `${trackId}.${extension}`);
   const existedBeforeWrite = imageFile.exists;
   if (!existedBeforeWrite) {
-    imageFile.create();
+    imageFile.create({ intermediates: true, overwrite: true });
     cleanupFiles?.push(imageFile);
   }
   try {
@@ -242,7 +262,7 @@ export async function saveTrackArtwork(
   }
 }
 
-function releaseMetadataReader(file: Blob) {
+function releaseMetadataReader(file: object) {
   const reader = metadataReaders.get(file);
   try {
     if (reader instanceof ExpoFileReader) reader.close();
@@ -251,7 +271,7 @@ function releaseMetadataReader(file: Blob) {
   }
 }
 
-function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
+function readAudioTags(file: File | Blob): Promise<ParsedAudioTags> {
   const operation = new Promise<ParsedAudioTags>((resolve, reject) => {
     try {
       const FileReader: MetadataBlobReader =
@@ -295,13 +315,25 @@ function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
 }
 
 export async function readTrackMetadata(
-  file: Blob,
+  file: File | Blob,
   fallback: Pick<Track, 'title' | 'artist'>,
   trackId: string,
   makeWebObjectUrl: (blob: Blob) => string,
   cleanupFiles?: File[],
 ): Promise<TrackMetadata> {
   const parsed = await readAudioTags(file);
+  let fileSize = 0;
+  let mimeType: string | null = null;
+  try {
+    fileSize = file.size ?? 0;
+  } catch {
+    fileSize = 0;
+  }
+  try {
+    mimeType = file.type || null;
+  } catch {
+    mimeType = null;
+  }
   const { tags } = parsed;
   const picture =
     typeof tags.picture === 'object' && tags.picture !== null
@@ -345,8 +377,8 @@ export async function readTrackMetadata(
   const title = metadata.Title || fallback.title;
   metadata.Title = title;
   metadata.Artist = artist;
-  metadata['File size'] = formatFileSize(file.size);
-  if (file.type) metadata['MIME type'] = file.type;
+  if (fileSize > 0) metadata['File size'] = formatFileSize(fileSize);
+  if (mimeType) metadata['MIME type'] = mimeType;
   if (parsed.type) metadata['Tag format'] = parsed.type;
   if (parsed.version) metadata['Tag version'] = parsed.version;
 

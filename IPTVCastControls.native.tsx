@@ -7,10 +7,19 @@ import {
 import { useEffect, useRef } from "react";
 import type { IPTVCastControlsProps } from "./IPTVCastControls";
 
+function isCastableUrl(url: string): boolean {
+  return /^https?:\/\//i.test(url.trim());
+}
+
 function contentTypeForUrl(url: string): string {
-  const path = new URL(url).pathname.toLowerCase();
-  if (path.endsWith(".mp4") || path.endsWith(".m4v")) return "video/mp4";
-  if (path.endsWith(".mpd")) return "application/dash+xml";
+  try {
+    const path = new URL(url).pathname.toLowerCase();
+    if (path.endsWith(".mp4") || path.endsWith(".m4v")) return "video/mp4";
+    if (path.endsWith(".mpd")) return "application/dash+xml";
+    if (path.endsWith(".ts")) return "video/mp2t";
+  } catch {
+    // Fall back to HLS live stream MIME type for non-standard URLs.
+  }
   return "application/x-mpegURL";
 }
 
@@ -24,19 +33,23 @@ export default function IPTVCastControls({
   onError,
 }: IPTVCastControlsProps) {
   const client = useRemoteMediaClient();
+  const clientRef = useRef(client);
+  const channelIdRef = useRef(channelId);
   const connectedRef = useRef(false);
   const previousClientRef = useRef(client);
   const loadedStreamRef = useRef<string | null>(null);
   const activeCandidateRef = useRef(0);
+  const lastFailedCandidateRef = useRef(-1);
   const onCastingChangeRef = useRef(onCastingChange);
   const onErrorRef = useRef(onError);
   const mediaStatus = useMediaStatus();
-  const runtimeFallbackAttemptedRef = useRef(false);
 
   useEffect(() => {
+    clientRef.current = client;
+    channelIdRef.current = channelId;
     onCastingChangeRef.current = onCastingChange;
     onErrorRef.current = onError;
-  }, [onCastingChange, onError]);
+  }, [channelId, client, onCastingChange, onError]);
 
   useEffect(() => {
     if (
@@ -44,18 +57,34 @@ export default function IPTVCastControls({
       mediaStatus.playerState !== "idle" ||
       mediaStatus.idleReason !== "error"
     ) return;
-    if (runtimeFallbackAttemptedRef.current) return;
-    runtimeFallbackAttemptedRef.current = true;
     const candidates = [...new Set([
       streamUrl,
       ...(streamUrls ?? []).filter((url) => url && url !== streamUrl),
-    ].filter((url): url is string => Boolean(url)))];
-    const currentIndex = candidates.indexOf(
-      mediaStatus.mediaInfo?.contentUrl ?? "",
-    );
-    if (currentIndex >= 0 && currentIndex + 1 < candidates.length) {
-      const nextUrl = candidates[currentIndex + 1];
-      void client?.loadMedia({
+    ].filter((url): url is string => Boolean(url) && isCastableUrl(url)))];
+    const currentIndex = activeCandidateRef.current;
+    if (lastFailedCandidateRef.current === currentIndex) return;
+    const failedUrl = candidates[currentIndex];
+    const reportedUrl = mediaStatus.mediaInfo?.contentUrl;
+    if (reportedUrl && failedUrl && reportedUrl !== failedUrl) return;
+    lastFailedCandidateRef.current = currentIndex;
+    const activeClient = client;
+    const targetChannelId = channelId;
+    if (!activeClient) return;
+
+    const tryNextRuntimeCandidate = (nextIndex: number) => {
+      if (
+        clientRef.current !== activeClient ||
+        channelIdRef.current !== targetChannelId
+      ) return;
+      if (nextIndex >= candidates.length) {
+        loadedStreamRef.current = null;
+        onCastingChangeRef.current(false);
+        onErrorRef.current("The Chromecast receiver could not play this stream.");
+        return;
+      }
+      const nextUrl = candidates[nextIndex];
+      activeCandidateRef.current = nextIndex;
+      void activeClient.loadMedia({
         autoplay: true,
         mediaInfo: {
           contentUrl: nextUrl,
@@ -64,16 +93,26 @@ export default function IPTVCastControls({
           metadata: { type: "generic", title: channelName ?? "Live channel" },
         },
       }).catch((error: unknown) => {
+        if (
+          clientRef.current !== activeClient ||
+          channelIdRef.current !== targetChannelId
+        ) return;
+        if (nextIndex + 1 < candidates.length) {
+          tryNextRuntimeCandidate(nextIndex + 1);
+          return;
+        }
+        loadedStreamRef.current = null;
+        onCastingChangeRef.current(false);
         onErrorRef.current(
           error instanceof Error
             ? `Could not start Chromecast playback: ${error.message}`
             : "Could not start Chromecast playback.",
         );
       });
-      return;
-    }
-    onErrorRef.current("The Chromecast receiver could not play this stream.");
-  }, [channelName, client, mediaStatus, streamUrl, streamUrls]);
+    };
+
+    tryNextRuntimeCandidate(currentIndex + 1);
+  }, [channelId, channelName, client, mediaStatus, streamUrl, streamUrls]);
 
   useEffect(() => {
     let cancelled = false;
@@ -97,12 +136,18 @@ export default function IPTVCastControls({
     const candidates = [...new Set([
       streamUrl,
       ...(streamUrls ?? []).filter((url) => url && url !== streamUrl),
-    ])];
+    ].filter((url): url is string => Boolean(url) && isCastableUrl(url)))];
+    if (candidates.length === 0) {
+      loadedStreamRef.current = null;
+      onCastingChangeRef.current(false);
+      onErrorRef.current("Chromecast supports HTTP and HTTPS streams only.");
+      return;
+    }
     const streamKey = `${channelId}:${candidates.join("|")}`;
     if (loadedStreamRef.current === streamKey) return;
     loadedStreamRef.current = streamKey;
     activeCandidateRef.current = 0;
-    runtimeFallbackAttemptedRef.current = false;
+    lastFailedCandidateRef.current = -1;
 
     const loadCandidate = (index: number) => {
       if (cancelled || index >= candidates.length) {
