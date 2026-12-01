@@ -18,6 +18,7 @@ export type Channel = {
   country?: string;
   language?: string;
   fallbackUrls?: string[];
+  streamError?: string;
 };
 
 const MAX_PLAYLIST_CHARS = 3_000_000;
@@ -25,8 +26,13 @@ const MAX_FALLBACK_STREAMS = 3;
 
 export type ParsedM3u = {
   channels: Channel[];
-  skippedStreams: number;
+  invalidStreams: number;
 };
+
+export type ParsedM3uEntry = Omit<
+  Channel,
+  "id" | "sourceId" | "url" | "fallbackUrls"
+> & { rawUrl: string };
 
 function normalizeIdentity(value: string | undefined): string {
   return value?.normalize("NFKC").trim().toLowerCase() ?? "";
@@ -53,6 +59,7 @@ function channelVariantKey(
 }
 
 function findTitleSeparator(line: string): number {
+  "worklet";
   let insideQuotes = false;
   for (let index = 0; index < line.length; index += 1) {
     if (line[index] === '"') insideQuotes = !insideQuotes;
@@ -117,16 +124,44 @@ export function parseM3uWithDiagnostics(
     throw new Error("This playlist is too large to import (maximum 3 MB).");
   }
 
+  const parsed = parseM3uEntries(contents);
+  return finalizeM3uEntries(
+    parsed.entries,
+    sourceId,
+    baseUrl,
+    parsed.invalidStreams,
+  );
+}
+
+export function parseM3uEntries(
+  contents: string,
+): { entries: ParsedM3uEntry[]; invalidStreams: number } {
+  "worklet";
   const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
-  const channels: Channel[] = [];
-  let pending: Omit<Channel, "id" | "sourceId" | "url"> | undefined;
-  const identityCounts = new Map<string, number>();
-  let skippedStreams = 0;
+  const entries: ParsedM3uEntry[] = [];
+  let pending: Omit<ParsedM3uEntry, "rawUrl" | "streamError"> | undefined;
+  let invalidStreams = 0;
+  const appendChannel = (rawUrl: string, streamError?: string) => {
+    if (!pending) return;
+    entries.push({
+      ...pending,
+      rawUrl,
+      ...(streamError ? { streamError } : {}),
+    });
+  };
+  const markPendingInvalid = (streamError: string) => {
+    if (!pending) return;
+    invalidStreams += 1;
+    appendChannel("", streamError);
+    pending = undefined;
+  };
+
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
 
     if (line.startsWith("#EXTINF:")) {
+      markPendingInvalid("Missing stream URL.");
       const comma = findTitleSeparator(line);
       const metadata = comma < 0 ? line : line.slice(0, comma);
       const title = comma < 0 ? "" : line.slice(comma + 1).trim();
@@ -150,61 +185,101 @@ export function parseM3uWithDiagnostics(
     }
 
     if (line.startsWith("#")) {
-      if (!/^#EXTVLCOPT(?::|=)/i.test(line)) pending = undefined;
+      if (!/^#EXTVLCOPT(?::|=)/i.test(line)) {
+        markPendingInvalid("Missing stream URL before an unsupported playlist field.");
+      }
       continue;
     }
     if (!pending) continue;
 
-    let url: string;
-    try {
-      url = validateStreamUrl(baseUrl ? new URL(line, baseUrl).href : line);
-    } catch {
-      skippedStreams += 1;
-      pending = undefined;
+    appendChannel(line);
+    pending = undefined;
+  }
+
+  markPendingInvalid("Missing stream URL.");
+
+  return { entries, invalidStreams };
+}
+
+export function finalizeM3uEntries(
+  entries: ParsedM3uEntry[],
+  sourceId: string,
+  baseUrl: string | undefined,
+  invalidStreams: number,
+): ParsedM3u {
+  const channels: Omit<Channel, "id" | "sourceId" | "fallbackUrls">[] = [];
+  for (const { rawUrl, streamError, ...entry } of entries) {
+    if (streamError) {
+      channels.push({ ...entry, url: "", streamError });
       continue;
     }
-
-    const channel = {
-      ...pending,
-      sourceId,
-      url,
-    };
-    const identity = channelVariantKey(channel);
-    const stableIdentity = channel.tvgId?.trim()
-      ? identity
-      : `${identity}|url:${url}`;
-    const occurrence = identityCounts.get(stableIdentity) ?? 0;
-    identityCounts.set(stableIdentity, occurrence + 1);
-    const duplicateDiscriminator = occurrence === 0
-      ? ""
-      : `:${stableHash(`${url}|${occurrence}`)}`;
-    channels.push({
-      ...channel,
-      id: `${sourceId}-${stableHash(stableIdentity)}${duplicateDiscriminator}`,
-    });
-    pending = undefined;
+    try {
+      const url = validateStreamUrl(
+        baseUrl ? new URL(rawUrl, baseUrl).href : rawUrl,
+      );
+      channels.push({ ...entry, url });
+    } catch (error) {
+      invalidStreams += 1;
+      channels.push({
+        ...entry,
+        url: rawUrl,
+        streamError: error instanceof Error
+          ? error.message
+          : "Unsupported stream URL.",
+      });
+    }
   }
 
   if (channels.length === 0) {
     throw new Error("No channels found. Make sure this is an M3U playlist.");
   }
 
-  const variantsByChannel = new Map<string, string[]>();
-  for (const channel of channels) {
+  return finalizeM3uChannels(channels, sourceId, invalidStreams);
+}
+
+export function finalizeM3uChannels(
+  channels: Omit<Channel, "id" | "sourceId" | "fallbackUrls">[],
+  sourceId: string,
+  invalidStreams: number,
+): ParsedM3u {
+  const identityCounts = new Map<string, number>();
+  const channelsWithIds = channels.map((channel) => {
+    const channelWithSource = { ...channel, sourceId };
+    const identity = channelVariantKey(channelWithSource);
+    const stableIdentity = channel.tvgId?.trim()
+      ? identity
+      : `${identity}|url:${channel.url}`;
+    const occurrence = identityCounts.get(stableIdentity) ?? 0;
+    identityCounts.set(stableIdentity, occurrence + 1);
+    const duplicateDiscriminator = occurrence === 0
+      ? ""
+      : `:${stableHash(`${channel.url}|${occurrence}`)}`;
+    return {
+      ...channelWithSource,
+      id: `${sourceId}-${stableHash(stableIdentity)}${duplicateDiscriminator}`,
+    };
+  });
+
+  const variantsByChannel = new Map<string, Set<string>>();
+  for (const channel of channelsWithIds) {
+    if (channel.streamError) continue;
     const key = channelVariantKey(channel);
-    const variants = variantsByChannel.get(key) ?? [];
-    if (!variants.includes(channel.url)) variants.push(channel.url);
+    const variants = variantsByChannel.get(key) ?? new Set<string>();
+    variants.add(channel.url);
     variantsByChannel.set(key, variants);
   }
 
   return {
-    channels: channels.map((channel) => {
-      const fallbackUrls = variantsByChannel
-        .get(channelVariantKey(channel))
-        ?.filter((url) => url !== channel.url)
-        .slice(0, MAX_FALLBACK_STREAMS);
+    channels: channelsWithIds.map((channel) => {
+      if (channel.streamError) return channel;
+      const variants = variantsByChannel.get(channelVariantKey(channel));
+      const fallbackUrls = variants
+        ? [...variants]
+          .filter((url) => url !== channel.url)
+          .slice(0, MAX_FALLBACK_STREAMS)
+        : undefined;
       return fallbackUrls?.length ? { ...channel, fallbackUrls } : channel;
     }),
-    skippedStreams,
+    invalidStreams,
   };
 }

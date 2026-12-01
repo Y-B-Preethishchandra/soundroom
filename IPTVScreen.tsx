@@ -26,11 +26,10 @@ import Pressable from "./src/TVFocusablePressable";
 import VlcStreamPlayer from "./src/components/VlcStreamPlayer";
 import {
   type Channel,
-  parseM3u,
-  parseM3uWithDiagnostics,
   type PlaylistSource,
   validateHttpUrl,
 } from "./src/playlist";
+import { parseM3uParallel } from "./src/playlistProcessing";
 import {
   filterAndSortChannels,
   getChannelMetadataOptions,
@@ -82,7 +81,7 @@ const QUALITY_LIMITS = [
 type LoadedSource = {
   source: PlaylistSource;
   channels: Channel[];
-  skippedStreams?: number;
+  invalidStreams?: number;
 };
 
 type LoadedGuide = {
@@ -122,7 +121,7 @@ async function loadPlaylist(
 ): Promise<LoadedSource> {
   if (refresh && source.url) {
     const contents = await fetchText(source.url, source.name);
-    const parsed = parseM3uWithDiagnostics(contents, source.id, source.url);
+    const parsed = await parseM3uParallel(contents, source.id, source.url);
     return {
       source: { ...source, cachedContents: contents, cachedAt: Date.now() },
       ...parsed,
@@ -130,7 +129,7 @@ async function loadPlaylist(
   }
 
   if (source.contents !== undefined) {
-    const parsed = parseM3uWithDiagnostics(
+    const parsed = await parseM3uParallel(
       source.contents,
       source.id,
       source.url,
@@ -142,7 +141,7 @@ async function loadPlaylist(
   }
 
   if (!refresh && source.cachedContents !== undefined) {
-    const parsed = parseM3uWithDiagnostics(
+    const parsed = await parseM3uParallel(
       source.cachedContents,
       source.id,
       source.url,
@@ -158,7 +157,7 @@ async function loadPlaylist(
   }
 
   const contents = await fetchText(source.url, source.name);
-  const parsed = parseM3uWithDiagnostics(contents, source.id, source.url);
+  const parsed = await parseM3uParallel(contents, source.id, source.url);
   return {
     source: { ...source, cachedContents: contents, cachedAt: Date.now() },
     ...parsed,
@@ -367,11 +366,14 @@ export default function IPTVScreen({
       null;
   const isUsingVlc = Boolean(
     selectedChannel &&
+      !selectedChannel.streamError &&
       (!isNativePlayerUrl(selectedChannel.url) ||
         vlcPlayback?.channelId === selectedChannel.id),
   );
   const vlcStreamUrl = selectedChannel
-    ? vlcPlayback?.channelId === selectedChannel.id
+    ? selectedChannel.streamError
+      ? null
+      : vlcPlayback?.channelId === selectedChannel.id
       ? vlcPlayback.url
       : !isNativePlayerUrl(selectedChannel.url)
       ? selectedChannel.url
@@ -442,7 +444,10 @@ export default function IPTVScreen({
 
   useEffect(() => {
     player.timeUpdateEventInterval =
-      active && !isCasting && selectedChannel && !isUsingVlc ? 1 : 0;
+      active && !isCasting && selectedChannel && !selectedChannel.streamError &&
+        !isUsingVlc
+        ? 1
+        : 0;
     const cleanup = () => {
       player.timeUpdateEventInterval = 0;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
@@ -461,6 +466,19 @@ export default function IPTVScreen({
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = null;
       player.pause();
+      return cleanup;
+    }
+
+    if (selectedChannel.streamError) {
+      activeStreamUrlRef.current = null;
+      loadedSourceKeyRef.current = selectedSourceKey;
+      player.pause();
+      setVlcPlayback(null);
+      setVlcIsPlaying(false);
+      setVlcIsLoading(false);
+      setVlcError(selectedChannel.streamError);
+      setRecoveryMessage("");
+      setIsRetrying(false);
       return cleanup;
     }
 
@@ -743,6 +761,41 @@ export default function IPTVScreen({
       const refreshedPlaylists = new Map<string, LoadedSource>();
       const refreshedGuides = new Map<string, LoadedGuide>();
 
+      const [playlistFallbacks, guideFallbacks] = await Promise.all([
+        Promise.all(
+          playlistSnapshot.map(async (source, index) => {
+            if (
+              playlistResults[index].status !== "rejected" ||
+              (source.contents === undefined &&
+                source.cachedContents === undefined)
+            ) {
+              return null;
+            }
+            try {
+              return await loadPlaylist(source);
+            } catch {
+              return null;
+            }
+          }),
+        ),
+        Promise.all(
+          guideSnapshot.map(async (source, index) => {
+            if (
+              guideResults[index].status !== "rejected" ||
+              (source.contents === undefined &&
+                source.cachedContents === undefined)
+            ) {
+              return null;
+            }
+            try {
+              return await loadGuide(source);
+            } catch {
+              return null;
+            }
+          }),
+        ),
+      ]);
+
       for (let index = 0; index < playlistResults.length; index += 1) {
         const result = playlistResults[index];
         const source = playlistSnapshot[index];
@@ -754,15 +807,8 @@ export default function IPTVScreen({
               ? result.reason.message
               : `Could not refresh "${source.name}".`,
           );
-          if (
-            source.contents !== undefined || source.cachedContents !== undefined
-          ) {
-            try {
-              refreshedPlaylists.set(source.id, await loadPlaylist(source));
-            } catch {
-              // Keep the source saved and report the refresh failure below.
-            }
-          }
+          const fallback = playlistFallbacks[index];
+          if (fallback) refreshedPlaylists.set(source.id, fallback);
         }
       }
 
@@ -777,15 +823,8 @@ export default function IPTVScreen({
               ? result.reason.message
               : `Could not refresh "${source.name}".`,
           );
-          if (
-            source.contents !== undefined || source.cachedContents !== undefined
-          ) {
-            try {
-              refreshedGuides.set(source.id, await loadGuide(source));
-            } catch {
-              // Keep the source saved and report the refresh failure below.
-            }
-          }
+          const fallback = guideFallbacks[index];
+          if (fallback) refreshedGuides.set(source.id, fallback);
         }
       }
 
@@ -875,15 +914,21 @@ export default function IPTVScreen({
         const cachedPlaylists: LoadedSource[] = [];
         const cachedGuides: LoadedGuide[] = [];
         const cacheFailures: string[] = migrationFailures;
-        for (const source of restoredSources) {
-          const contents = source.contents ?? source.cachedContents;
-          if (contents === undefined) continue;
-          try {
-            cachedPlaylists.push({
-              source,
-              channels: parseM3u(contents, source.id, source.url),
-            });
-          } catch (cacheError) {
+        const cachedPlaylistResults = await Promise.allSettled(
+          restoredSources.map((source) => {
+            const contents = source.contents ?? source.cachedContents;
+            return contents === undefined
+              ? Promise.resolve(null)
+              : loadPlaylist(source);
+          }),
+        );
+        for (let index = 0; index < cachedPlaylistResults.length; index += 1) {
+          const result = cachedPlaylistResults[index];
+          const source = restoredSources[index];
+          if (result.status === "fulfilled") {
+            if (result.value) cachedPlaylists.push(result.value);
+          } else {
+            const cacheError = result.reason;
             cacheFailures.push(
               cacheError instanceof Error
                 ? `Saved playlist "${source.name}" could not be loaded: ${cacheError.message}`
@@ -981,10 +1026,10 @@ export default function IPTVScreen({
         });
         setNotice(
           `Added ${loaded.channels.length} channels from ${source.name}.` +
-            (loaded.skippedStreams
-              ? ` Skipped ${loaded.skippedStreams} channel${
-                loaded.skippedStreams === 1 ? "" : "s"
-              } with unsupported stream URLs.`
+            (loaded.invalidStreams
+              ? ` ${loaded.invalidStreams} channel${
+                loaded.invalidStreams === 1 ? " has" : "s have"
+              } unsupported or missing stream URLs and will show an error.`
               : ""),
         );
       } else {
@@ -1109,7 +1154,15 @@ export default function IPTVScreen({
               <View style={styles.playerCard}>
                 {selectedChannel
                   ? (
-                    isUsingVlc && vlcStreamUrl
+                    selectedChannel.streamError
+                      ? (
+                        <View style={styles.playerEmpty}>
+                          <Text style={styles.emptyTitle}>
+                            Channel unavailable
+                          </Text>
+                        </View>
+                      )
+                      : isUsingVlc && vlcStreamUrl
                       ? (
                         <VlcStreamPlayer
                           key={`${selectedChannel.id}:${vlcRetryKey}`}
@@ -1153,7 +1206,7 @@ export default function IPTVScreen({
                   )}
               </View>
 
-              {selectedChannel
+              {selectedChannel && !selectedChannel.streamError
                 ? (
                   <View style={styles.playerControls}>
                     {Platform.OS !== "web" && !isUsingVlc
@@ -1461,24 +1514,26 @@ export default function IPTVScreen({
                     )
                     : null}
                 </View>
-                {selectedChannel &&
+                {selectedChannel && !selectedChannel.streamError &&
                     (isRetrying ||
                       (isUsingVlc ? vlcIsLoading : status === "loading"))
                   ? <ActivityIndicator color={colors.accent} />
                   : null}
               </View>
 
-              {selectedChannel && (isUsingVlc ? vlcError : playbackError?.message)
+              {selectedChannel &&
+                (selectedChannel.streamError ||
+                  (isUsingVlc ? vlcError : playbackError?.message))
                 ? (
                   <Text style={styles.errorBanner}>
-                    Stream error: {isUsingVlc
-                      ? vlcError
-                      : playbackError?.message}
+                    Channel error: {selectedChannel.streamError ??
+                      (isUsingVlc ? vlcError : playbackError?.message)}
                   </Text>
                 )
                 : null}
 
-              {selectedChannel && (recoveryMessage || isOffline)
+              {selectedChannel && !selectedChannel.streamError &&
+                  (recoveryMessage || isOffline)
                 ? (
                   <View style={styles.recoveryPanel}>
                     <Text style={styles.recoveryText}>
@@ -1701,6 +1756,9 @@ export default function IPTVScreen({
                   return (
                     <Pressable
                       accessibilityRole="button"
+                      accessibilityLabel={item.streamError
+                        ? `${item.name}, error: ${item.streamError}`
+                        : item.name}
                       accessibilityState={{ selected: active }}
                       onPress={() =>
                         updateSettings({ selectedChannelId: item.id })}
@@ -1719,17 +1777,33 @@ export default function IPTVScreen({
                         <Text style={styles.channelName} numberOfLines={1}>
                           {item.name}
                         </Text>
-                        <Text style={styles.channelMeta} numberOfLines={1}>
-                          {item.group ||
-                            sources.find((source) =>
-                              source.id === item.sourceId
-                            )?.name}
+                        <Text
+                          style={[
+                            styles.channelMeta,
+                            item.streamError && styles.channelErrorMeta,
+                          ]}
+                          numberOfLines={1}
+                        >
+                          {item.streamError
+                            ? `Error: ${item.streamError}`
+                            : item.group ||
+                              sources.find((source) =>
+                                source.id === item.sourceId
+                              )?.name}
                         </Text>
                       </View>
                       <Text
-                        style={active ? styles.playingLabel : styles.rowPlay}
+                        style={item.streamError
+                          ? styles.channelErrorLabel
+                          : active
+                          ? styles.playingLabel
+                          : styles.rowPlay}
                       >
-                        {active ? "PLAYING" : "▶"}
+                        {item.streamError
+                          ? "ERROR"
+                          : active
+                          ? "PLAYING"
+                          : "▶"}
                       </Text>
                     </Pressable>
                   );
@@ -2670,11 +2744,19 @@ function createStyles(colors: IPTVColors) {
     channelInfo: { flex: 1, minWidth: 0 },
     channelName: { color: colors.ink, fontSize: 14, fontWeight: "600" },
     channelMeta: { color: colors.muted, fontSize: 11, marginTop: 4 },
+    channelErrorMeta: { color: colors.danger },
     playingLabel: {
       color: colors.accent,
       fontSize: 9,
       fontWeight: "800",
       letterSpacing: 1,
+    },
+    channelErrorLabel: {
+      color: colors.danger,
+      fontSize: 9,
+      fontWeight: "800",
+      letterSpacing: 1,
+      paddingHorizontal: 5,
     },
     rowPlay: { color: colors.muted, fontSize: 12, paddingHorizontal: 5 },
     listEmpty: {

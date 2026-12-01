@@ -159,6 +159,7 @@ const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
 const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
+const MUSIC_SCAN_BATCH_SIZE = 4;
 const PLAYER_THEMES = {
   lime: '#D6F36A',
   violet: '#A99AE8',
@@ -390,6 +391,7 @@ function MusicPlayer() {
     () => new Map<string, Animated.Value>(),
   );
   const handledDropFolderScanRequest = useRef(0);
+  const cancelMusicFolderScanRef = useRef(false);
   const notificationPermissionRequested = useRef(false);
   const lastRecordedPlayTrackRef = useRef<string | null>(null);
   const listeningTrackRef = useRef<string | null>(null);
@@ -741,15 +743,13 @@ function MusicPlayer() {
     });
   }, [setNotice, updateLibrary]);
 
-  const persistImportedTrack = useCallback(
-    (track: Track) =>
-      updateLibrary((currentTracks) =>
-        currentTracks.some((existingTrack) => existingTrack.id === track.id)
-          ? currentTracks.map((existingTrack) =>
-              existingTrack.id === track.id ? track : existingTrack,
-            )
-          : [...currentTracks, track],
-      ),
+  const persistImportedTracks = useCallback(
+    (importedTracks: Track[]) =>
+      updateLibrary((currentTracks) => {
+        const tracksById = new Map(currentTracks.map((track) => [track.id, track]));
+        for (const track of importedTracks) tracksById.set(track.id, track);
+        return [...tracksById.values()];
+      }),
     [updateLibrary],
   );
 
@@ -2582,7 +2582,7 @@ function MusicPlayer() {
             : 'No supported audio files were selected.',
         );
       }
-      return { importedCount: 0, failedCount: 0 };
+      return { importedCount: 0, failedCount: 0, firstImportError: '' };
     }
 
     const musicDirectory =
@@ -2591,131 +2591,152 @@ function MusicPlayer() {
         : new Directory(Paths.document, MUSIC_FOLDER);
     musicDirectory?.create({ intermediates: true, idempotent: true });
 
-    const importedTracks: Track[] = [];
+    type PreparedAudioTrack = {
+      track: Track;
+      metadataFile: Blob | null;
+      name: string;
+    };
+    const preparedTracks: (PreparedAudioTrack | undefined)[] =
+      new Array(audioAssets.length);
     let metadataReadFailures = 0;
     let importFailures = 0;
     let firstImportError = '';
     let metadataPersistenceError = '';
-    for (const [assetIndex, asset] of audioAssets.entries()) {
-      const fallback = trackDetails(asset.name);
-      const unavailableTrack = asset.sourceUri
-        ? unavailableTracksBySourceUri.get(asset.sourceUri)
-        : undefined;
-      const id = unavailableTrack?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const addedAt = unavailableTrack?.addedAt ?? Date.now() + assetIndex;
-      let savedWebAudioId: string | null = null;
-      let createdWebUrl: string | null = null;
-      let copiedFile: File | null = null;
-      let importedTrack: Track;
-      try {
-        if (Platform.OS === 'web') {
-          if (!asset.file) {
-            throw new Error(`The browser could not access ${asset.name}. Please choose it again.`);
-          }
-          await saveWebAudio(id, asset.file);
-          savedWebAudioId = id;
-          const uri = makeWebObjectUrl(asset.file);
-          createdWebUrl = uri;
-          importedTrack = {
-            id,
-            uri,
-            fileName: asset.name,
-            sourceUri: asset.sourceUri,
-            ...fallbackTrackMetadata(asset.file, fallback),
-            addedAt,
-          };
-        } else {
-          if (!asset.uri) {
-            throw new Error(`The selected audio file ${asset.name} is not available.`);
-          }
-          const sourceFile = new File(asset.uri);
-          let trackUri = sourceFile.uri;
-          if (copyToAppStorage) {
-            const safeName = asset.name.replace(/[\\/:*?"<>|]/g, '_') || 'audio';
-            const destination = new File(musicDirectory!, `${id}-${safeName}`);
-            copiedFile = destination;
-            await sourceFile.copy(destination);
-            trackUri = destination.uri;
-          }
-          importedTrack = {
-            ...unavailableTrack,
-            id,
-            uri: trackUri,
-            fileName: asset.name,
-            sourceUri: copyToAppStorage ? asset.sourceUri : sourceFile.uri,
-            ...fallbackTrackMetadata(copyToAppStorage ? copiedFile! : sourceFile, fallback),
-            addedAt,
-          };
-        }
-
-        await persistImportedTrack(importedTrack);
-        importedTracks.push(importedTrack);
-        if (copiedFile) cleanup.copiedFiles.push(copiedFile);
-        if (savedWebAudioId) cleanup.savedWebFiles.push(savedWebAudioId);
-        if (createdWebUrl) cleanup.createdWebUrls.push(createdWebUrl);
-      } catch (error) {
-        importFailures += 1;
-        firstImportError ||= `${asset.name}: ${errorMessage(error)}`;
-        console.warn(`Could not add ${asset.name}: ${errorMessage(error)}`);
-        if (createdWebUrl) revokeWebObjectUrl(createdWebUrl);
-        if (savedWebAudioId) {
-          try {
-            await removeWebAudio(savedWebAudioId);
-          } catch (cleanupError) {
-            console.warn(
-              `Could not clean up ${asset.name}: ${errorMessage(cleanupError)}`,
-            );
-          }
-        }
-        if (copiedFile?.exists) {
-          try {
-            copiedFile.delete();
-          } catch (cleanupError) {
-            console.warn(
-              `Could not clean up ${asset.name}: ${errorMessage(cleanupError)}`,
-            );
-          }
-        }
-        onProgress?.(assetIndex + 1, audioAssets.length);
-        continue;
-      }
-
-      const metadataFile = Platform.OS === 'web'
-        ? asset.file
-        : copiedFile ?? (asset.uri ? new File(asset.uri) : null);
-      if (!metadataFile) {
-        onProgress?.(assetIndex + 1, audioAssets.length);
-        continue;
-      }
-
-      try {
-        const metadata = await readTrackMetadata(
-          metadataFile,
-          fallback,
-          id,
-          makeWebObjectUrl,
-          cleanup.copiedFiles,
-        );
-        const enrichedTrack = { ...importedTrack, ...metadata };
+    const importConcurrency = MUSIC_SCAN_BATCH_SIZE;
+    for (let offset = 0; offset < audioAssets.length; offset += importConcurrency) {
+      const batch = audioAssets.slice(offset, offset + importConcurrency);
+      await Promise.all(batch.map(async (asset, batchIndex) => {
+        const assetIndex = offset + batchIndex;
+        const fallback = trackDetails(asset.name);
+        const unavailableTrack = asset.sourceUri
+          ? unavailableTracksBySourceUri.get(asset.sourceUri)
+          : undefined;
+        const id = unavailableTrack?.id ?? `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const addedAt = unavailableTrack?.addedAt ?? Date.now() + assetIndex;
+        let savedWebAudioId: string | null = null;
+        let createdWebUrl: string | null = null;
+        let copiedFile: File | null = null;
         try {
-          await persistImportedTrack(enrichedTrack);
-          const importedIndex = importedTracks.findIndex((track) => track.id === id);
-          if (importedIndex >= 0) importedTracks[importedIndex] = enrichedTrack;
+          let importedTrack: Track;
+          if (Platform.OS === 'web') {
+            if (!asset.file) {
+              throw new Error(`The browser could not access ${asset.name}. Please choose it again.`);
+            }
+            await saveWebAudio(id, asset.file);
+            savedWebAudioId = id;
+            const uri = makeWebObjectUrl(asset.file);
+            createdWebUrl = uri;
+            importedTrack = {
+              id,
+              uri,
+              fileName: asset.name,
+              sourceUri: asset.sourceUri,
+              ...fallbackTrackMetadata(asset.file, fallback),
+              addedAt,
+            };
+          } else {
+            if (!asset.uri) {
+              throw new Error(`The selected audio file ${asset.name} is not available.`);
+            }
+            const sourceFile = new File(asset.uri);
+            let trackUri = sourceFile.uri;
+            if (copyToAppStorage) {
+              const safeName = asset.name.replace(/[\\/:*?"<>|]/g, '_') || 'audio';
+              const destination = new File(musicDirectory!, `${id}-${safeName}`);
+              copiedFile = destination;
+              await sourceFile.copy(destination);
+              trackUri = destination.uri;
+            }
+            importedTrack = {
+              ...unavailableTrack,
+              id,
+              uri: trackUri,
+              fileName: asset.name,
+              sourceUri: copyToAppStorage ? asset.sourceUri : sourceFile.uri,
+              ...fallbackTrackMetadata(copyToAppStorage ? copiedFile! : sourceFile, fallback),
+              addedAt,
+            };
+          }
+
+          const metadataFile = Platform.OS === 'web'
+            ? asset.file ?? null
+            : copiedFile ?? (asset.uri ? new File(asset.uri) : null);
+          preparedTracks[assetIndex] = { track: importedTrack, metadataFile, name: asset.name };
+          if (copiedFile) cleanup.copiedFiles.push(copiedFile);
+          if (savedWebAudioId) cleanup.savedWebFiles.push(savedWebAudioId);
+          if (createdWebUrl) cleanup.createdWebUrls.push(createdWebUrl);
         } catch (error) {
-          metadataPersistenceError ||= errorMessage(error);
+          importFailures += 1;
+          firstImportError ||= `${asset.name}: ${errorMessage(error)}`;
+          console.warn(`Could not add ${asset.name}: ${errorMessage(error)}`);
+          if (createdWebUrl) revokeWebObjectUrl(createdWebUrl);
+          if (savedWebAudioId) {
+            try {
+              await removeWebAudio(savedWebAudioId);
+            } catch (cleanupError) {
+              console.warn(`Could not clean up ${asset.name}: ${errorMessage(cleanupError)}`);
+            }
+          }
+          if (copiedFile?.exists) {
+            try {
+              copiedFile.delete();
+            } catch (cleanupError) {
+              console.warn(`Could not clean up ${asset.name}: ${errorMessage(cleanupError)}`);
+            }
+          }
+          onProgress?.(assetIndex + 1, audioAssets.length);
+        }
+      }));
+    }
+
+    const readyTracks = preparedTracks.filter(
+      (preparedTrack): preparedTrack is PreparedAudioTrack => preparedTrack !== undefined,
+    );
+    const importedTracks = readyTracks.map(({ track }) => track);
+    if (importedTracks.length > 0) {
+      await persistImportedTracks(importedTracks);
+    }
+
+    const enrichedTracks: Track[] = [];
+    for (let offset = 0; offset < readyTracks.length; offset += importConcurrency) {
+      const batch = readyTracks.slice(offset, offset + importConcurrency);
+      await Promise.all(batch.map(async ({ track, metadataFile, name }, batchIndex) => {
+        const assetIndex = offset + batchIndex;
+        if (!metadataFile) {
+          onProgress?.(assetIndex + 1, audioAssets.length);
+          return;
+        }
+        try {
+          const metadata = await readTrackMetadata(
+            metadataFile,
+            track,
+            track.id,
+            makeWebObjectUrl,
+            cleanup.copiedFiles,
+          );
+          enrichedTracks.push({ ...track, ...metadata });
+        } catch (error) {
+          metadataReadFailures += 1;
+          console.warn(`Could not read audio tags for ${name}: ${errorMessage(error)}`);
+        }
+        onProgress?.(assetIndex + 1, audioAssets.length);
+      }));
+    }
+    if (enrichedTracks.length > 0) {
+      try {
+        await persistImportedTracks(enrichedTracks);
+        const enrichedById = new Map(enrichedTracks.map((track) => [track.id, track]));
+        for (let index = 0; index < importedTracks.length; index += 1) {
+          importedTracks[index] = enrichedById.get(importedTracks[index].id) ?? importedTracks[index];
         }
       } catch (error) {
-        metadataReadFailures += 1;
-        console.warn(
-          `Could not read audio tags for ${asset.name}: ${errorMessage(error)}`,
-        );
+        metadataPersistenceError ||= errorMessage(error);
       }
-      onProgress?.(assetIndex + 1, audioAssets.length);
     }
 
     if (importedTracks.length === 0 && importFailures > 0) {
       if (showNotice) setNotice(`Could not add songs: ${firstImportError}`);
-      return { importedCount: 0, failedCount: importFailures };
+      return { importedCount: 0, failedCount: importFailures, firstImportError };
     }
 
     const songCount = importedTracks.length;
@@ -2749,8 +2770,12 @@ function MusicPlayer() {
           .join(' '),
       );
     }
-    return { importedCount: importedTracks.length, failedCount: importFailures };
-  }, [makeWebObjectUrl, persistImportedTrack]);
+    return {
+      importedCount: importedTracks.length,
+      failedCount: importFailures,
+      firstImportError,
+    };
+  }, [makeWebObjectUrl, persistImportedTracks]);
 
   const toggleAiFeatures = async () => {
     if (!aiSettingsReady || Platform.OS === 'web') return;
@@ -2938,17 +2963,66 @@ function MusicPlayer() {
     }
   };
 
+  const cancelMusicFolderScan = () => {
+    cancelMusicFolderScanRef.current = true;
+    setNotice('Stopping the scan after the current batch…');
+  };
+
   const scanExistingMusicFolder = async () => {
+    cancelMusicFolderScanRef.current = false;
     setIsScanningDropFolder(true);
+    setDropFolderScanProgress({ phase: 'scanning', found: 0, processed: 0 });
     setNotice('');
+    let importedCount = 0;
+    let failedCount = 0;
+    let firstImportError = '';
+    const assets: ImportAudioAsset[] = [];
+    const importBatch = async () => {
+      if (assets.length === 0) return;
+      const batch = assets.splice(0, assets.length);
+      try {
+        const result = await importAudioFiles(
+          batch,
+          'folder',
+          { copiedFiles: [], savedWebFiles: [], createdWebUrls: [] },
+          {
+            copyToAppStorage: false,
+            showNotice: false,
+            onProgress: () => {
+              setDropFolderScanProgress((progress) =>
+                progress
+                  ? { ...progress, phase: 'importing', processed: progress.processed + 1 }
+                  : progress,
+              );
+            },
+          },
+        );
+        importedCount += result.importedCount;
+        failedCount += result.failedCount;
+        firstImportError ||= result.firstImportError;
+      } catch (error) {
+        failedCount += batch.length;
+        firstImportError ||= errorMessage(error);
+      }
+      setDropFolderScanProgress((progress) =>
+        progress ? { ...progress, phase: 'scanning' } : progress,
+      );
+    };
+
     try {
       const selectedDirectory = await Directory.pickDirectoryAsync();
+      if (cancelMusicFolderScanRef.current) {
+        setNotice('Folder scan stopped.');
+        return;
+      }
       const pendingDirectories = [selectedDirectory];
-      const assets: ImportAudioAsset[] = [];
       const knownUris = new Set(ignoredDropSources);
-      while (pendingDirectories.length > 0) {
+      let visitedEntries = 0;
+      scanLoop: while (pendingDirectories.length > 0) {
+        if (cancelMusicFolderScanRef.current) break;
         const directory = pendingDirectories.pop()!;
         for (const entry of directory.list()) {
+          if (cancelMusicFolderScanRef.current) break scanLoop;
           if (entry instanceof Directory) {
             pendingDirectories.push(entry);
           } else if (isAudioFileName(entry.name) && !knownUris.has(entry.uri)) {
@@ -2958,22 +3032,45 @@ function MusicPlayer() {
               sourceUri: entry.uri,
             });
             knownUris.add(entry.uri);
+            setDropFolderScanProgress((progress) =>
+              progress ? { ...progress, found: progress.found + 1 } : progress,
+            );
+            if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
+          }
+          visitedEntries += 1;
+          if (visitedEntries % 64 === 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 0));
           }
         }
       }
 
-      await importAudioFiles(
-        assets,
-        'folder',
-        { copiedFiles: [], savedWebFiles: [], createdWebUrls: [] },
-        { copyToAppStorage: false },
-      );
+      await importBatch();
+      if (cancelMusicFolderScanRef.current) {
+        setNotice(
+          `Folder scan stopped. ${importedCount} ${
+            importedCount === 1 ? 'song was' : 'songs were'
+          } added${failedCount > 0 ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}` : ''}.`,
+        );
+      } else if (importedCount > 0 || failedCount > 0) {
+        setNotice(
+          `${importedCount} ${
+            importedCount === 1 ? 'song was' : 'songs were'
+          } added without copying audio into WaveDeck${
+            failedCount > 0
+              ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}`
+              : ''
+          }.`,
+        );
+      } else {
+        setNotice('Folder scan complete. No new audio files were found.');
+      }
     } catch (error) {
       if (!isPickerCancelled(error)) {
         setNotice(`Could not scan existing music folder: ${errorMessage(error)}`);
       }
     } finally {
       setIsScanningDropFolder(false);
+      setDropFolderScanProgress(null);
     }
   };
 
@@ -3032,6 +3129,7 @@ function MusicPlayer() {
 
     let active = true;
     const scanDropFolder = async () => {
+      cancelMusicFolderScanRef.current = false;
       setIsScanningDropFolder(true);
       try {
         const root = Platform.OS === 'ios'
@@ -3048,13 +3146,68 @@ function MusicPlayer() {
           ),
         );
         const ignoredSources = new Set(ignoredDropSources);
+        const assets: ImportAudioAsset[] = [];
         let importedCount = 0;
         let failedCount = 0;
         let firstImportError = '';
-        while (pendingDirectories.length > 0) {
-          if (!active) return;
+        let visitedEntries = 0;
+        const importBatch = async () => {
+          if (assets.length === 0) return;
+          const batch = assets.splice(0, assets.length);
+          const cleanup = {
+            copiedFiles: [] as File[],
+            savedWebFiles: [] as string[],
+            createdWebUrls: [] as string[],
+          };
+          try {
+            const result = await importAudioFiles(
+              batch,
+              'folder',
+              cleanup,
+              {
+                showNotice: false,
+                onProgress: () => {
+                  if (active && isManualScan) {
+                    setDropFolderScanProgress((progress) =>
+                      progress
+                        ? {
+                            ...progress,
+                            phase: 'importing',
+                            processed: progress.processed + 1,
+                          }
+                        : progress,
+                    );
+                  }
+                },
+              },
+            );
+            importedCount += result.importedCount;
+            failedCount += result.failedCount;
+            firstImportError ||= result.firstImportError;
+          } catch (error) {
+            failedCount += batch.length;
+            firstImportError ||= errorMessage(error);
+            for (const file of cleanup.copiedFiles) {
+              if (!file.exists) continue;
+              try {
+                file.delete();
+              } catch (cleanupError) {
+                console.warn(`Could not clean up ${file.name}: ${errorMessage(cleanupError)}`);
+              }
+            }
+          }
+          if (active && isManualScan) {
+            setDropFolderScanProgress((progress) =>
+              progress ? { ...progress, phase: 'scanning' } : progress,
+            );
+          }
+        };
+
+        scanLoop: while (pendingDirectories.length > 0) {
+          if (!active || cancelMusicFolderScanRef.current) break;
           const directory = pendingDirectories.pop()!;
           for (const entry of directory.list()) {
+            if (!active || cancelMusicFolderScanRef.current) break scanLoop;
             if (entry instanceof Directory) {
               if (
                 Platform.OS === 'ios' &&
@@ -3072,6 +3225,11 @@ function MusicPlayer() {
                 continue;
               }
               knownSourceUris.add(entry.uri);
+              assets.push({
+                name: entry.name,
+                uri: entry.uri,
+                sourceUri: entry.uri,
+              });
               if (isManualScan) {
                 setDropFolderScanProgress((progress) =>
                   progress
@@ -3079,64 +3237,29 @@ function MusicPlayer() {
                     : progress,
                 );
               }
-
-              const cleanup = {
-                copiedFiles: [] as File[],
-                savedWebFiles: [] as string[],
-                createdWebUrls: [] as string[],
-              };
-              try {
-                const result = await importAudioFiles(
-                  [{
-                    name: entry.name,
-                    uri: entry.uri,
-                    sourceUri: entry.uri,
-                  }],
-                  'folder',
-                  cleanup,
-                  {
-                    showNotice: false,
-                    onProgress: () => {
-                      if (isManualScan) {
-                        setDropFolderScanProgress((progress) =>
-                          progress
-                            ? {
-                                ...progress,
-                                phase: 'importing',
-                                processed: progress.processed + 1,
-                              }
-                            : progress,
-                        );
-                      }
-                    },
-                  },
-                );
-                importedCount += result.importedCount;
-                failedCount += result.failedCount;
-              } catch (error) {
-                failedCount += 1;
-                firstImportError ||= `${entry.name}: ${errorMessage(error)}`;
-                for (const file of cleanup.copiedFiles) {
-                  if (file.exists) file.delete();
-                }
-                if (isManualScan) {
-                  setDropFolderScanProgress((progress) =>
-                    progress
-                      ? {
-                          ...progress,
-                          phase: 'importing',
-                          processed: progress.processed + 1,
-                        }
-                      : progress,
-                  );
-                }
-                if (!active) return;
-              }
+              if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
+            }
+            visitedEntries += 1;
+            if (visitedEntries % 64 === 0) {
+              await new Promise<void>((resolve) => setTimeout(resolve, 0));
             }
           }
         }
 
-        if (active && (importedCount > 0 || failedCount > 0)) {
+        if (!active) return;
+        await importBatch();
+
+        if (active && cancelMusicFolderScanRef.current) {
+          setNotice(
+            `Folder scan stopped. ${importedCount} ${
+              importedCount === 1 ? 'song was' : 'songs were'
+            } added${
+              failedCount > 0
+                ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}`
+                : ''
+            }.`,
+          );
+        } else if (active && (importedCount > 0 || failedCount > 0)) {
           setNotice(
             [
               isManualScan ? 'Folder scan complete.' : '',
@@ -4800,6 +4923,27 @@ function MusicPlayer() {
                     </Text>
                     <Text style={styles.settingDescription}>
                       Add tracks without copying audio into WaveDeck.
+                    </Text>
+                  </View>
+                </Pressable>
+              )}
+              {isScanningDropFolder && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Stop music folder scan"
+                  onPress={cancelMusicFolderScan}
+                  style={({ pressed }) => [
+                    styles.addMenuOption,
+                    pressed && styles.buttonPressed,
+                  ]}
+                >
+                  <View style={styles.scanButtonContent}>
+                    <ActivityIndicator size="small" color={COLORS.accent} />
+                    <Text style={styles.addMenuOptionText}>
+                      Stop scanning
+                      {dropFolderScanProgress
+                        ? ` · ${dropFolderScanProgress.found} found`
+                        : ''}
                     </Text>
                   </View>
                 </Pressable>

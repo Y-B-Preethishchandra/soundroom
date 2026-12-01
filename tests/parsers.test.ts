@@ -6,7 +6,13 @@ import {
   getChannelMetadataOptions,
 } from "../src/channelFilters";
 import { guideChannelMatches, normalizeGuideIdentity, parseXmltv } from "../src/guide";
-import { parseM3u, parseM3uWithDiagnostics } from "../src/playlist";
+import {
+  finalizeM3uEntries,
+  parseM3u,
+  parseM3uEntries,
+  parseM3uWithDiagnostics,
+} from "../src/playlist";
+import { splitM3uIntoChunks } from "../src/playlistChunks";
 
 test("M3U parsing handles BOM, CRLF, relative URLs, and stable identities", () => {
   const contents = "\uFEFF#EXTM3U\r\n" +
@@ -19,21 +25,33 @@ test("M3U parsing handles BOM, CRLF, relative URLs, and stable identities", () =
   assert.notEqual(first[0].id, "source-1-0");
 });
 
-test("M3U parsing rejects unsupported stream URLs when no valid channel remains", () => {
-  assert.throws(
-    () => parseM3u('#EXTINF:-1,Channel\njavascript:alert(1)', "source-1"),
-  );
-});
-
-test("M3U parsing reports skipped unsupported streams", () => {
+test("M3U parsing keeps unsupported URLs as error channels and continues", () => {
   const parsed = parseM3uWithDiagnostics(
     '#EXTINF:-1,Unsupported Channel\njavascript:alert(1)\n' +
       '#EXTINF:-1,Example News\nhttps://example.com/news.m3u8',
     "source-1",
   );
 
-  assert.equal(parsed.channels.length, 1);
-  assert.equal(parsed.skippedStreams, 1);
+  assert.equal(parsed.channels.length, 2);
+  assert.equal(parsed.channels[0].name, "Unsupported Channel");
+  assert.match(parsed.channels[0].streamError ?? "", /Only HTTP/);
+  assert.equal(parsed.channels[1].name, "Example News");
+  assert.equal(parsed.channels[1].streamError, undefined);
+  assert.equal(parsed.invalidStreams, 1);
+});
+
+test("M3U parsing keeps channels with a missing URL as errors", () => {
+  const parsed = parseM3uWithDiagnostics(
+    "#EXTINF:-1,Missing URL\n" +
+      "#EXTINF:-1,Example News\nhttps://example.com/news.m3u8",
+    "source-1",
+  );
+
+  assert.equal(parsed.channels.length, 2);
+  assert.equal(parsed.channels[0].name, "Missing URL");
+  assert.equal(parsed.channels[0].streamError, "Missing stream URL.");
+  assert.equal(parsed.channels[1].name, "Example News");
+  assert.equal(parsed.invalidStreams, 1);
 });
 
 test("M3U parsing retains SRT streams for VLC playback", () => {
@@ -45,7 +63,7 @@ test("M3U parsing retains SRT streams for VLC playback", () => {
   assert.equal(parsed.channels.length, 1);
   assert.equal(parsed.channels[0].name, "Advocate Broadcasting Network");
   assert.equal(parsed.channels[0].url, "srt://102.89.119.176:4001");
-  assert.equal(parsed.skippedStreams, 0);
+  assert.equal(parsed.invalidStreams, 0);
 });
 
 test("M3U parsing retains RTMP streams for VLC playback", () => {
@@ -59,7 +77,7 @@ test("M3U parsing retains RTMP streams for VLC playback", () => {
     parsed.channels[0].url,
     "rtmp://stream.example.com/live/channel",
   );
-  assert.equal(parsed.skippedStreams, 0);
+  assert.equal(parsed.invalidStreams, 0);
 });
 
 test("M3U parsing retains channel country and language attributes", () => {
@@ -148,6 +166,35 @@ test("M3U fallback identities include the source and tvg id", () => {
   const first = parseM3u(playlist, "source-a");
   const second = parseM3u(playlist, "source-b");
   assert.notEqual(first[0].id, second[0].id);
+});
+
+test("M3U chunks preserve global channel identities and fallback streams", () => {
+  const contents = Array.from(
+    { length: 300 },
+    (_, index) =>
+      `#EXTINF:-1 tvg-id="news",News ${index}\n../streams/${index}.m3u8`,
+  ).join("\n");
+  const sourceId = "source-1";
+  const baseUrl = "https://example.com/lists/current.m3u";
+  const expected = parseM3uWithDiagnostics(contents, sourceId, baseUrl);
+  const chunks = splitM3uIntoChunks(contents);
+  const parsedChunks = chunks.map((chunk) =>
+    parseM3uEntries(chunk)
+  );
+  const parsedInChunks = finalizeM3uEntries(
+    parsedChunks.flatMap((chunk) => chunk.entries),
+    sourceId,
+    baseUrl,
+    parsedChunks.reduce((total, chunk) => total + chunk.invalidStreams, 0),
+  );
+
+  assert.equal(chunks.length, 3);
+  assert.deepEqual(parsedInChunks, expected);
+  assert.deepEqual(parsedInChunks.channels[0].fallbackUrls, [
+    "https://example.com/streams/1.m3u8",
+    "https://example.com/streams/2.m3u8",
+    "https://example.com/streams/3.m3u8",
+  ]);
 });
 
 test("M3U parser ignores VLC options between EXTINF metadata and the stream", () => {
