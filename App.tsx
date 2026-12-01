@@ -2,6 +2,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import { BlurTargetView } from 'expo-blur';
 import { Directory, File, Paths } from 'expo-file-system';
+import * as FileSystemLegacy from 'expo-file-system/legacy';
 import { StatusBar } from 'expo-status-bar';
 import Slider from '@react-native-community/slider';
 import {
@@ -74,6 +75,7 @@ import {
 } from './musicAiBackground';
 import { MUSIC_AI_ANALYSIS_VERSION } from './musicAiTypes';
 import { THEME_COLORS, type ThemeColors, type ThemeMode } from './theme';
+import { withTimeout } from './src/withTimeout';
 import reviewHelpers from './reviewHelpers.cjs';
 import {
   type BrowseMode,
@@ -157,9 +159,98 @@ const PLAYBACK_SPEED_KEY = 'soundroom.playback-speed.v1';
 const AUDIO_ROUTE_KEY = 'soundroom.audio-route.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
+const PLAYBACK_SESSION_VERSION = 1;
 const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MUSIC_SCAN_BATCH_SIZE = 4;
+const DIRECTORY_ENTRY_BATCH_SIZE = 64;
+
+type DirectoryScanEntry =
+  | { entry: File | Directory }
+  | { error: string };
+
+function buildTrackSourceIndex(tracks: Track[]) {
+  const knownSourceUris = new Set<string>();
+  const tracksBySourceUri = new Map<string, Track>();
+  for (const track of tracks) {
+    if (track.sourceUri) {
+      knownSourceUris.add(track.sourceUri);
+      tracksBySourceUri.set(track.sourceUri, track);
+    }
+    if (track.uri) knownSourceUris.add(track.uri);
+  }
+  return { knownSourceUris, tracksBySourceUri };
+}
+
+async function* listDirectoryEntries(
+  directory: Directory,
+): AsyncGenerator<DirectoryScanEntry> {
+  try {
+    const entries = directory.list();
+    for (let offset = 0; offset < entries.length; offset += DIRECTORY_ENTRY_BATCH_SIZE) {
+      for (const entry of entries.slice(offset, offset + DIRECTORY_ENTRY_BATCH_SIZE)) {
+        if (!entry.exists) {
+          yield { error: 'A folder entry is no longer available.' };
+        } else {
+          yield { entry };
+        }
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    }
+    return;
+  } catch (error) {
+    if (Platform.OS !== 'android' || !directory.uri.startsWith('content://')) {
+      yield { error: errorMessage(error) };
+      return;
+    }
+    try {
+      const childUris = await withTimeout(
+        FileSystemLegacy.StorageAccessFramework.readDirectoryAsync(directory.uri),
+        15_000,
+        'Reading folder contents timed out.',
+      );
+      for (let offset = 0; offset < childUris.length; offset += DIRECTORY_ENTRY_BATCH_SIZE) {
+        for (const uri of childUris.slice(offset, offset + DIRECTORY_ENTRY_BATCH_SIZE)) {
+          try {
+            const safDirectory = new Directory(uri);
+            let isDirectory = false;
+            try {
+              safDirectory.list();
+              isDirectory = true;
+            } catch {
+              isDirectory = false;
+            }
+            yield { entry: isDirectory ? safDirectory : new File(uri) };
+          } catch (entryError) {
+            yield { error: errorMessage(entryError) };
+          }
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+    } catch (fallbackError) {
+      yield { error: errorMessage(fallbackError) };
+    }
+  }
+}
+
+function formatMetadataScanWarning(failures: number, firstError: string): string {
+  if (failures === 0) return '';
+  return ` Tags could not be read for ${failures} ${
+    failures === 1 ? 'file' : 'files'
+  }; filename details were used${firstError ? ` (${firstError})` : ''}.`;
+}
+
+function formatDirectoryScanWarning(failures: number, firstError: string): string {
+  if (failures === 0) return '';
+  return ` ${failures} folder item${failures === 1 ? '' : 's'} could not be inspected${
+    firstError ? ` (${firstError})` : ''
+  }.`;
+}
+
+function formatMetadataPersistenceWarning(error: string): string {
+  return error ? ` Audio details could not be saved: ${error}.` : '';
+}
+
 const PLAYER_THEMES = {
   lime: '#D6F36A',
   violet: '#A99AE8',
@@ -387,11 +478,14 @@ function MusicPlayer() {
     };
   }, []);
   const tracksRef = useRef<Track[]>([]);
+  const trackSourceIndexRef = useRef(buildTrackSourceIndex([]));
   const [queueRowOffsets, setQueueRowOffsets] = useState(
     () => new Map<string, Animated.Value>(),
   );
   const handledDropFolderScanRequest = useRef(0);
   const cancelMusicFolderScanRef = useRef(false);
+  const dropFolderScanLockRef = useRef(false);
+  const dropFolderScanQueuedRef = useRef(false);
   const notificationPermissionRequested = useRef(false);
   const lastRecordedPlayTrackRef = useRef<string | null>(null);
   const listeningTrackRef = useRef<string | null>(null);
@@ -458,6 +552,7 @@ function MusicPlayer() {
 
   useEffect(() => {
     tracksRef.current = tracks;
+    trackSourceIndexRef.current = buildTrackSourceIndex(tracks);
   }, [tracks]);
 
   useEffect(
@@ -537,6 +632,7 @@ function MusicPlayer() {
       void AsyncStorage.setItem(
         PLAYBACK_SESSION_KEY,
         JSON.stringify({
+          version: PLAYBACK_SESSION_VERSION,
           queueTrackIds: playbackQueueRef.current.map((track) => track.id),
           currentTrackId: currentTrack?.id ?? null,
           shuffle: isShuffling,
@@ -717,6 +813,7 @@ function MusicPlayer() {
           if (updatedTracks === currentTracks) return currentTracks;
           await saveLibrary(updatedTracks);
           tracksRef.current = updatedTracks;
+          trackSourceIndexRef.current = buildTrackSourceIndex(updatedTracks);
           setTracks(updatedTracks);
           return updatedTracks;
         });
@@ -1685,6 +1782,7 @@ function MusicPlayer() {
   useEffect(() => {
     if (isLoading) return;
     let active = true;
+    let restoreTimeout: ReturnType<typeof setTimeout> | null = null;
     void AsyncStorage.getItem(PLAYBACK_SESSION_KEY)
       .then((saved) => {
         if (!saved || !active) return;
@@ -1692,8 +1790,19 @@ function MusicPlayer() {
         if (typeof parsed !== 'object' || parsed === null) return;
         const session = parsed as Record<string, unknown>;
         if (!Array.isArray(session.queueTrackIds)) return;
+        if (
+          session.version !== undefined &&
+          (typeof session.version !== 'number' ||
+            session.version !== PLAYBACK_SESSION_VERSION)
+        ) return;
+        const seenQueueIds = new Set<string>();
         const restoredQueue = session.queueTrackIds
           .filter((id): id is string => typeof id === 'string')
+          .filter((id) => {
+            if (seenQueueIds.has(id)) return false;
+            seenQueueIds.add(id);
+            return true;
+          })
           .map((id) => tracksRef.current.find((track) => track.id === id))
           .filter((track): track is Track =>
             track !== undefined && track.unavailable !== true,
@@ -1703,7 +1812,7 @@ function MusicPlayer() {
           const savedTrack = tracksRef.current.find(
             (track) => track.id === session.currentTrackId && track.unavailable !== true,
           );
-          if (savedTrack) {
+          if (savedTrack && restoredQueue.some((track) => track.id === savedTrack.id)) {
             currentTrackIdRef.current = savedTrack.id;
             lastRecordedPlayTrackRef.current = null;
             listeningTrackRef.current = null;
@@ -1727,6 +1836,10 @@ function MusicPlayer() {
               restoredPositionRef.current = 0;
               setPlayback((status) => ({ ...status, currentTime: 0, playing: false }));
             }
+            if (restoreTimeout) clearTimeout(restoreTimeout);
+            restoreTimeout = setTimeout(() => {
+              restoredPositionRef.current = null;
+            }, 15_000);
           }
         }
         if (typeof session.shuffle === 'boolean') setIsShuffling(session.shuffle);
@@ -1738,6 +1851,7 @@ function MusicPlayer() {
       });
     return () => {
       active = false;
+      if (restoreTimeout) clearTimeout(restoreTimeout);
     };
   }, [isLoading, setPlaybackQueueSynced]);
 
@@ -1754,6 +1868,13 @@ function MusicPlayer() {
     crossfadeTriggeredRef.current = false;
     crossfadeIncomingRef.current = false;
     setActiveAudioSlot('a');
+    try {
+      audioRefB.current?.pause();
+      audioRefB.current?.setVolume(0);
+      audioRefA.current?.setVolume(playerVolume);
+    } catch {
+      // Slot cleanup is best-effort.
+    }
     setIncomingTrack(null);
     audioRef.current = audioRefA.current;
     try {
@@ -1896,6 +2017,16 @@ function MusicPlayer() {
     }
     crossfadeTriggeredRef.current = false;
     crossfadeIncomingRef.current = false;
+    try {
+      const inactiveSlot = activeAudioSlot === 'a'
+        ? audioRefB.current
+        : audioRefA.current;
+      inactiveSlot?.pause();
+      inactiveSlot?.setVolume(0);
+      audioRef.current?.setVolume(playerVolume);
+    } catch {
+      // Queue cleanup is best-effort.
+    }
     setIncomingTrack(null);
     if (currentTrack?.id !== track.id) return;
 
@@ -2062,6 +2193,11 @@ function MusicPlayer() {
         crossfadeTriggeredRef.current = false;
         crossfadeIncomingRef.current = false;
         try {
+          const inactiveSlot = activeAudioSlot === 'a'
+            ? audioRefB.current
+            : audioRefA.current;
+          inactiveSlot?.pause();
+          inactiveSlot?.setVolume(0);
           audioRef.current?.setVolume(playerVolume);
         } catch {
           // Volume restoration is best-effort.
@@ -2384,29 +2520,10 @@ function MusicPlayer() {
     if (currentTrackIdRef.current !== trackId) return;
     setPlayback((status) => ({ ...status, playing: false }));
     const unavailableTrack = tracksRef.current.find((track) => track.id === trackId);
-    if (unavailableTrack?.unavailable) {
-      const reason =
-        unavailableTrack.unavailableReason === 'permission'
-          ? 'Source folder access was revoked.'
-          : unavailableTrack.unavailableReason === 'unsupported'
-            ? 'Its audio format is unsupported.'
-            : 'The source file is missing or no longer accessible.';
-      setNotice(`Could not play this track: ${reason}`);
-      return;
-    }
-    const classifiedReason =
-      reviewHelpers.classifyAudioError(error) as 'missing' | 'permission' | 'unsupported';
-    if (classifiedReason === 'unsupported') {
-      void updateLibrary((currentTracks) =>
-        currentTracks.map((track) =>
-          track.id === trackId
-            ? { ...track, unavailable: true, unavailableReason: 'unsupported' }
-            : track,
-        ),
-      ).catch(() => undefined);
-      setNotice('This track could not be played because its audio format is unsupported.');
-      return;
-    }
+    const classifiedReason = (
+      unavailableTrack?.unavailableReason ??
+      reviewHelpers.classifyAudioError(error)
+    ) as 'missing' | 'permission' | 'unsupported';
     void updateLibrary((currentTracks) =>
       currentTracks.map((track) =>
         track.id === trackId
@@ -2414,11 +2531,58 @@ function MusicPlayer() {
           : track,
       ),
     ).catch(() => undefined);
-    setNotice(
-      classifiedReason === 'permission'
-        ? 'Could not play this track because source folder permission was revoked.'
-        : 'Could not play this track because the source file is missing or no longer accessible.',
+
+    flushPendingListeningSeconds();
+    if (crossfadeIntervalRef.current !== null) {
+      clearInterval(crossfadeIntervalRef.current);
+      crossfadeIntervalRef.current = null;
+    }
+    crossfadeTriggeredRef.current = false;
+    crossfadeIncomingRef.current = false;
+    try {
+      audioRefA.current?.pause();
+      audioRefB.current?.pause();
+      audioRefA.current?.setVolume(0);
+      audioRefB.current?.setVolume(0);
+    } catch {
+      // Failed-source transport cleanup is best-effort.
+    }
+    setIncomingTrack(null);
+
+    const failedIndex = playbackQueueRef.current.findIndex((track) => track.id === trackId);
+    const remainingQueue = playbackQueueRef.current.filter(
+      (track) => track.id !== trackId && track.unavailable !== true,
     );
+    setPlaybackQueueSynced(remainingQueue);
+    const reason =
+      classifiedReason === 'permission'
+        ? 'Source folder access was revoked.'
+        : classifiedReason === 'unsupported'
+          ? 'Its audio format is unsupported.'
+          : 'The source file is missing or no longer accessible.';
+    let nextTrack: Track | undefined;
+    if (!isRepeating) {
+      if (isRepeatAll && remainingQueue.length > 0) {
+        nextTrack = remainingQueue[0];
+      } else if (failedIndex >= 0) {
+        nextTrack = remainingQueue[Math.min(failedIndex, remainingQueue.length - 1)];
+      } else {
+        nextTrack = remainingQueue[0];
+      }
+    }
+    if (nextTrack) {
+      setNotice(`Skipped unavailable track: ${reason}`);
+      playTrack(nextTrack, remainingQueue);
+      return;
+    }
+    currentTrackIdRef.current = null;
+    listeningTrackRef.current = null;
+    lastListeningPositionRef.current = 0;
+    lastListeningWallTimeRef.current = 0;
+    setCurrentTrack(null);
+    setPlayback({ currentTime: 0, duration: 0, playing: false });
+    setNotice(`Could not play this track: ${reason}`);
+    void PlaybackNotificationManager.hide().catch(() => undefined);
   };
 
   const onAudioPlay = (trackId: string) => {
@@ -2477,6 +2641,15 @@ function MusicPlayer() {
       clearInterval(crossfadeIntervalRef.current);
       crossfadeIntervalRef.current = null;
     }
+    try {
+      const inactiveSlot = activeAudioSlot === 'a'
+        ? audioRefB.current
+        : audioRefA.current;
+      inactiveSlot?.pause();
+      inactiveSlot?.setVolume(0);
+    } catch {
+      // End-of-track cleanup is best-effort.
+    }
     listeningTrackRef.current = null;
     lastListeningPositionRef.current = 0;
     try {
@@ -2525,8 +2698,28 @@ function MusicPlayer() {
       previous: () => moveTrack(-1),
       seek: (seconds) => seekTo(seconds),
       stop: () => {
+        flushPendingListeningSeconds();
+        if (crossfadeIntervalRef.current !== null) {
+          clearInterval(crossfadeIntervalRef.current);
+          crossfadeIntervalRef.current = null;
+        }
+        crossfadeTriggeredRef.current = false;
+        crossfadeIncomingRef.current = false;
+        try {
+          audioRefA.current?.pause();
+          audioRefB.current?.pause();
+          audioRefA.current?.setVolume(0);
+          audioRefB.current?.setVolume(0);
+        } catch {
+          // Notification stop cleanup is best-effort.
+        }
+        listeningTrackRef.current = null;
+        lastListeningPositionRef.current = 0;
+        lastListeningWallTimeRef.current = 0;
+        setIncomingTrack(null);
         audioRef.current?.pause();
         setPlayback((status) => ({ ...status, playing: false }));
+        void PlaybackNotificationManager.hide().catch(() => undefined);
       },
     };
   });
@@ -2571,24 +2764,33 @@ function MusicPlayer() {
       showNotice = true,
       copyToAppStorage = true,
       onProgress,
+      onEnrichedTracks,
     }: {
       showNotice?: boolean;
       copyToAppStorage?: boolean;
       onProgress?: (processed: number, total: number) => void;
+      onEnrichedTracks?: (tracks: Track[]) => void;
     } = {},
   ) => {
-    const unavailableTracksBySourceUri = new Map(
-      Platform.OS === 'web'
-        ? []
-        : tracksRef.current.flatMap((track) =>
-            track.sourceUri && !new File(track.uri).exists
-              ? [[track.sourceUri, track] as const]
-              : [],
-          ),
-    );
-    const knownSourceUris = new Set(
-      tracksRef.current.flatMap((track) => [track.sourceUri, track.uri].filter(Boolean) as string[]),
-    );
+    const { knownSourceUris, tracksBySourceUri } = trackSourceIndexRef.current;
+    const unavailableTracksBySourceUri = new Map<string, Track>();
+    if (Platform.OS !== 'web') {
+      for (const asset of assets) {
+        if (!asset.sourceUri || unavailableTracksBySourceUri.has(asset.sourceUri)) continue;
+        const track = tracksBySourceUri.get(asset.sourceUri);
+        if (!track) continue;
+        try {
+          if (!new File(track.uri).exists) {
+            unavailableTracksBySourceUri.set(asset.sourceUri, track);
+          }
+        } catch (error) {
+          unavailableTracksBySourceUri.set(asset.sourceUri, track);
+          console.warn(
+            `Could not check whether ${track.fileName} is available: ${errorMessage(error)}`,
+          );
+        }
+      }
+    }
     const audioAssets = assets.filter(
       (asset) =>
         isAudioAsset(asset) &&
@@ -2604,7 +2806,13 @@ function MusicPlayer() {
             : 'No supported audio files were selected.',
         );
       }
-      return { importedCount: 0, failedCount: 0, firstImportError: '' };
+      return {
+        importedCount: 0,
+        failedCount: 0,
+        firstImportError: '',
+        metadataReadFailures: 0,
+        firstMetadataReadError: '',
+      };
     }
 
     const musicDirectory =
@@ -2621,6 +2829,7 @@ function MusicPlayer() {
     const preparedTracks: (PreparedAudioTrack | undefined)[] =
       new Array(audioAssets.length);
     let metadataReadFailures = 0;
+    let firstMetadataReadError = '';
     let importFailures = 0;
     let firstImportError = '';
     let metadataPersistenceError = '';
@@ -2739,26 +2948,37 @@ function MusicPlayer() {
           enrichedTracks.push({ ...track, ...metadata });
         } catch (error) {
           metadataReadFailures += 1;
+          firstMetadataReadError ||= `${name}: ${errorMessage(error)}`;
           console.warn(`Could not read audio tags for ${name}: ${errorMessage(error)}`);
         }
         onProgress?.(assetIndex + 1, audioAssets.length);
       }));
     }
     if (enrichedTracks.length > 0) {
-      try {
-        await persistImportedTracks(enrichedTracks);
-        const enrichedById = new Map(enrichedTracks.map((track) => [track.id, track]));
-        for (let index = 0; index < importedTracks.length; index += 1) {
-          importedTracks[index] = enrichedById.get(importedTracks[index].id) ?? importedTracks[index];
+      if (onEnrichedTracks) {
+        onEnrichedTracks(enrichedTracks);
+      } else {
+        try {
+          await persistImportedTracks(enrichedTracks);
+          const enrichedById = new Map(enrichedTracks.map((track) => [track.id, track]));
+          for (let index = 0; index < importedTracks.length; index += 1) {
+            importedTracks[index] = enrichedById.get(importedTracks[index].id) ?? importedTracks[index];
+          }
+        } catch (error) {
+          metadataPersistenceError ||= errorMessage(error);
         }
-      } catch (error) {
-        metadataPersistenceError ||= errorMessage(error);
       }
     }
 
     if (importedTracks.length === 0 && importFailures > 0) {
       if (showNotice) setNotice(`Could not add songs: ${firstImportError}`);
-      return { importedCount: 0, failedCount: importFailures, firstImportError };
+      return {
+        importedCount: 0,
+        failedCount: importFailures,
+        firstImportError,
+        metadataReadFailures,
+        firstMetadataReadError,
+      };
     }
 
     const songCount = importedTracks.length;
@@ -2785,7 +3005,9 @@ function MusicPlayer() {
           metadataReadFailures > 0
             ? `Tags could not be read for ${metadataReadFailures} ${
                 metadataReadFailures === 1 ? 'file' : 'files'
-              }; filename details were used where possible.`
+              }; filename details were used where possible${
+                firstMetadataReadError ? ` (${firstMetadataReadError})` : ''
+              }.`
             : '',
         ]
           .filter(Boolean)
@@ -2796,6 +3018,8 @@ function MusicPlayer() {
       importedCount: importedTracks.length,
       failedCount: importFailures,
       firstImportError,
+      metadataReadFailures,
+      firstMetadataReadError,
     };
   }, [makeWebObjectUrl, persistImportedTracks]);
 
@@ -2928,6 +3152,8 @@ function MusicPlayer() {
     const copiedFiles: File[] = [];
     const savedWebFiles: string[] = [];
     const createdWebUrls: string[] = [];
+    let directoryScanFailures = 0;
+    let firstDirectoryScanError = '';
 
     try {
       let assets: ImportAudioAsset[];
@@ -2938,15 +3164,30 @@ function MusicPlayer() {
       } else {
         const selectedDirectory = await Directory.pickDirectoryAsync();
         const pendingDirectories = [selectedDirectory];
+        const visitedDirectories = new Set([selectedDirectory.uri]);
         assets = [];
         while (pendingDirectories.length > 0) {
           const directory = pendingDirectories.pop()!;
-          for (const entry of directory.list()) {
-            if (entry instanceof Directory) {
-              pendingDirectories.push(entry);
-            } else if (isAudioFileName(entry.name)) {
-              assets.push({ name: entry.name, uri: entry.uri, sourceUri: entry.uri });
+          try {
+            for await (const result of listDirectoryEntries(directory)) {
+              if ('error' in result) {
+                directoryScanFailures += 1;
+                firstDirectoryScanError ||= result.error;
+                continue;
+              }
+              const entry = result.entry;
+              if (entry instanceof Directory) {
+                if (!visitedDirectories.has(entry.uri)) {
+                  visitedDirectories.add(entry.uri);
+                  pendingDirectories.push(entry);
+                }
+              } else if (isAudioFileName(entry.name)) {
+                assets.push({ name: entry.name, uri: entry.uri, sourceUri: entry.uri });
+              }
             }
+          } catch (error) {
+            directoryScanFailures += 1;
+            firstDirectoryScanError ||= errorMessage(error);
           }
         }
       }
@@ -2956,6 +3197,13 @@ function MusicPlayer() {
         savedWebFiles,
         createdWebUrls,
       });
+      if (directoryScanFailures > 0) {
+        setNotice((currentNotice) =>
+          [currentNotice, formatDirectoryScanWarning(directoryScanFailures, firstDirectoryScanError).trim()]
+            .filter(Boolean)
+            .join(' '),
+        );
+      }
     } catch (error) {
       let cleanupFailed = false;
       for (const id of savedWebFiles) {
@@ -2991,6 +3239,12 @@ function MusicPlayer() {
   };
 
   const scanExistingMusicFolder = async () => {
+    if (dropFolderScanLockRef.current) {
+      setNotice('A folder scan is already running.');
+      return;
+    }
+    dropFolderScanLockRef.current = true;
+    dropFolderScanQueuedRef.current = false;
     cancelMusicFolderScanRef.current = false;
     setIsScanningDropFolder(true);
     setDropFolderScanProgress({ phase: 'scanning', found: 0, processed: 0 });
@@ -2998,7 +3252,13 @@ function MusicPlayer() {
     let importedCount = 0;
     let failedCount = 0;
     let firstImportError = '';
+    let metadataReadFailures = 0;
+    let firstMetadataReadError = '';
+    let metadataPersistenceError = '';
+    let directoryScanFailures = 0;
+    let firstDirectoryScanError = '';
     const assets: ImportAudioAsset[] = [];
+    const enrichedTracks: Track[] = [];
     const importBatch = async () => {
       if (assets.length === 0) return;
       const batch = assets.splice(0, assets.length);
@@ -3017,11 +3277,14 @@ function MusicPlayer() {
                   : progress,
               );
             },
+            onEnrichedTracks: (tracks) => enrichedTracks.push(...tracks),
           },
         );
         importedCount += result.importedCount;
         failedCount += result.failedCount;
         firstImportError ||= result.firstImportError;
+        metadataReadFailures += result.metadataReadFailures;
+        firstMetadataReadError ||= result.firstMetadataReadError;
       } catch (error) {
         failedCount += batch.length;
         firstImportError ||= errorMessage(error);
@@ -3038,40 +3301,61 @@ function MusicPlayer() {
         return;
       }
       const pendingDirectories = [selectedDirectory];
+      const visitedDirectories = new Set([selectedDirectory.uri]);
       const knownUris = new Set(ignoredDropSources);
-      let visitedEntries = 0;
       scanLoop: while (pendingDirectories.length > 0) {
         if (cancelMusicFolderScanRef.current) break;
         const directory = pendingDirectories.pop()!;
-        for (const entry of directory.list()) {
-          if (cancelMusicFolderScanRef.current) break scanLoop;
-          if (entry instanceof Directory) {
-            pendingDirectories.push(entry);
-          } else if (isAudioFileName(entry.name) && !knownUris.has(entry.uri)) {
-            assets.push({
-              name: entry.name,
-              uri: entry.uri,
-              sourceUri: entry.uri,
-            });
-            knownUris.add(entry.uri);
-            setDropFolderScanProgress((progress) =>
-              progress ? { ...progress, found: progress.found + 1 } : progress,
-            );
-            if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
+        try {
+          for await (const result of listDirectoryEntries(directory)) {
+            if (cancelMusicFolderScanRef.current) break scanLoop;
+            if ('error' in result) {
+              directoryScanFailures += 1;
+              firstDirectoryScanError ||= result.error;
+              continue;
+            }
+            const entry = result.entry;
+            if (entry instanceof Directory) {
+              if (!visitedDirectories.has(entry.uri)) {
+                visitedDirectories.add(entry.uri);
+                pendingDirectories.push(entry);
+              }
+            } else if (isAudioFileName(entry.name) && !knownUris.has(entry.uri)) {
+              assets.push({
+                name: entry.name,
+                uri: entry.uri,
+                sourceUri: entry.uri,
+              });
+              knownUris.add(entry.uri);
+              setDropFolderScanProgress((progress) =>
+                progress ? { ...progress, found: progress.found + 1 } : progress,
+              );
+              if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
+            }
           }
-          visitedEntries += 1;
-          if (visitedEntries % 64 === 0) {
-            await new Promise<void>((resolve) => setTimeout(resolve, 0));
-          }
+        } catch (error) {
+          directoryScanFailures += 1;
+          firstDirectoryScanError ||= errorMessage(error);
         }
       }
 
       await importBatch();
+      if (enrichedTracks.length > 0) {
+        try {
+          await persistImportedTracks(enrichedTracks);
+        } catch (error) {
+          metadataPersistenceError = errorMessage(error);
+        }
+      }
+      const scanWarning =
+        `${formatMetadataScanWarning(metadataReadFailures, firstMetadataReadError)}` +
+        `${formatMetadataPersistenceWarning(metadataPersistenceError)}` +
+        `${formatDirectoryScanWarning(directoryScanFailures, firstDirectoryScanError)}`;
       if (cancelMusicFolderScanRef.current) {
         setNotice(
           `Folder scan stopped. ${importedCount} ${
             importedCount === 1 ? 'song was' : 'songs were'
-          } added${failedCount > 0 ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}` : ''}.`,
+          } added${failedCount > 0 ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}` : ''}.${scanWarning}`,
         );
       } else if (importedCount > 0 || failedCount > 0) {
         setNotice(
@@ -3081,10 +3365,12 @@ function MusicPlayer() {
             failedCount > 0
               ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}`
               : ''
-          }.`,
+          }.${scanWarning}`,
         );
       } else {
-        setNotice('Folder scan complete. No new audio files were found.');
+        setNotice(
+          `Folder scan complete. No new audio files were found.${scanWarning}`,
+        );
       }
     } catch (error) {
       if (!isPickerCancelled(error)) {
@@ -3093,6 +3379,11 @@ function MusicPlayer() {
     } finally {
       setIsScanningDropFolder(false);
       setDropFolderScanProgress(null);
+      dropFolderScanLockRef.current = false;
+      if (dropFolderScanQueuedRef.current) {
+        dropFolderScanQueuedRef.current = false;
+        setDropFolderScanRequest((request) => request + 1);
+      }
     }
   };
 
@@ -3120,8 +3411,10 @@ function MusicPlayer() {
     try {
       watcher = new Directory(dropFolderUri).watch(
         () => {
-          if (!isScanningDropFolder) {
+          if (!dropFolderScanLockRef.current) {
             setDropFolderScanRequest((request) => request + 1);
+          } else {
+            dropFolderScanQueuedRef.current = true;
           }
         },
         { debounce: 1_500 },
@@ -3130,8 +3423,10 @@ function MusicPlayer() {
       watcher = null;
     }
     const interval = setInterval(() => {
-      if (!isScanningDropFolder) {
+      if (!dropFolderScanLockRef.current) {
         setDropFolderScanRequest((request) => request + 1);
+      } else {
+        dropFolderScanQueuedRef.current = true;
       }
     }, 5 * 60_000);
     return () => {
@@ -3151,6 +3446,12 @@ function MusicPlayer() {
 
     let active = true;
     const scanDropFolder = async () => {
+      if (dropFolderScanLockRef.current) {
+        dropFolderScanQueuedRef.current = true;
+        return;
+      }
+      dropFolderScanLockRef.current = true;
+      dropFolderScanQueuedRef.current = false;
       cancelMusicFolderScanRef.current = false;
       setIsScanningDropFolder(true);
       try {
@@ -3169,10 +3470,16 @@ function MusicPlayer() {
         );
         const ignoredSources = new Set(ignoredDropSources);
         const assets: ImportAudioAsset[] = [];
+        const enrichedTracks: Track[] = [];
         let importedCount = 0;
         let failedCount = 0;
         let firstImportError = '';
-        let visitedEntries = 0;
+        let metadataReadFailures = 0;
+        let firstMetadataReadError = '';
+        let metadataPersistenceError = '';
+        let directoryScanFailures = 0;
+        let firstDirectoryScanError = '';
+        const visitedDirectories = new Set([root.uri]);
         const importBatch = async () => {
           if (assets.length === 0) return;
           const batch = assets.splice(0, assets.length);
@@ -3201,11 +3508,14 @@ function MusicPlayer() {
                     );
                   }
                 },
+                onEnrichedTracks: (tracks) => enrichedTracks.push(...tracks),
               },
             );
             importedCount += result.importedCount;
             failedCount += result.failedCount;
             firstImportError ||= result.firstImportError;
+            metadataReadFailures += result.metadataReadFailures;
+            firstMetadataReadError ||= result.firstMetadataReadError;
           } catch (error) {
             failedCount += batch.length;
             firstImportError ||= errorMessage(error);
@@ -3228,48 +3538,72 @@ function MusicPlayer() {
         scanLoop: while (pendingDirectories.length > 0) {
           if (!active || cancelMusicFolderScanRef.current) break;
           const directory = pendingDirectories.pop()!;
-          for (const entry of directory.list()) {
-            if (!active || cancelMusicFolderScanRef.current) break scanLoop;
-            if (entry instanceof Directory) {
-              if (
-                Platform.OS === 'ios' &&
-                directory.uri === root.uri &&
-                [MUSIC_FOLDER, ARTWORK_FOLDER].includes(entry.name)
-              ) {
+          try {
+            for await (const result of listDirectoryEntries(directory)) {
+              if (!active || cancelMusicFolderScanRef.current) break scanLoop;
+              if ('error' in result) {
+                directoryScanFailures += 1;
+                firstDirectoryScanError ||= result.error;
                 continue;
               }
-              pendingDirectories.push(entry);
-            } else if (isAudioFileName(entry.name)) {
-              if (
-                knownSourceUris.has(entry.uri) ||
-                ignoredSources.has(entry.uri)
-              ) {
-                continue;
+              const entry = result.entry;
+              if (entry instanceof Directory) {
+                if (
+                  Platform.OS === 'ios' &&
+                  directory.uri === root.uri &&
+                  [MUSIC_FOLDER, ARTWORK_FOLDER].includes(entry.name)
+                ) {
+                  continue;
+                }
+                if (!visitedDirectories.has(entry.uri)) {
+                  visitedDirectories.add(entry.uri);
+                  pendingDirectories.push(entry);
+                }
+              } else if (isAudioFileName(entry.name)) {
+                if (
+                  knownSourceUris.has(entry.uri) ||
+                  ignoredSources.has(entry.uri)
+                ) {
+                  continue;
+                }
+                knownSourceUris.add(entry.uri);
+                assets.push({
+                  name: entry.name,
+                  uri: entry.uri,
+                  sourceUri: entry.uri,
+                });
+                if (isManualScan) {
+                  setDropFolderScanProgress((progress) =>
+                    progress
+                      ? { ...progress, found: progress.found + 1 }
+                      : progress,
+                  );
+                }
+                if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
               }
-              knownSourceUris.add(entry.uri);
-              assets.push({
-                name: entry.name,
-                uri: entry.uri,
-                sourceUri: entry.uri,
-              });
-              if (isManualScan) {
-                setDropFolderScanProgress((progress) =>
-                  progress
-                    ? { ...progress, found: progress.found + 1 }
-                    : progress,
-                );
-              }
-              if (assets.length >= MUSIC_SCAN_BATCH_SIZE) await importBatch();
             }
-            visitedEntries += 1;
-            if (visitedEntries % 64 === 0) {
-              await new Promise<void>((resolve) => setTimeout(resolve, 0));
-            }
+          } catch (error) {
+            directoryScanFailures += 1;
+            firstDirectoryScanError ||= errorMessage(error);
           }
         }
 
-        if (!active) return;
         await importBatch();
+        if (enrichedTracks.length > 0) {
+          try {
+            await persistImportedTracks(enrichedTracks);
+          } catch (error) {
+            metadataPersistenceError = errorMessage(error);
+          }
+        }
+        if (!active) return;
+        const scanWarnings = [
+          formatMetadataScanWarning(metadataReadFailures, firstMetadataReadError).trim(),
+          formatMetadataPersistenceWarning(metadataPersistenceError).trim(),
+          formatDirectoryScanWarning(directoryScanFailures, firstDirectoryScanError).trim(),
+        ]
+          .filter(Boolean)
+          .join(' ');
 
         if (active && cancelMusicFolderScanRef.current) {
           setNotice(
@@ -3279,7 +3613,7 @@ function MusicPlayer() {
               failedCount > 0
                 ? `; ${failedCount} could not be added${firstImportError ? ` (${firstImportError})` : ''}`
                 : ''
-            }.`,
+            }.${scanWarnings ? ` ${scanWarnings}` : ''}`,
           );
         } else if (active && (importedCount > 0 || failedCount > 0)) {
           setNotice(
@@ -3295,12 +3629,15 @@ function MusicPlayer() {
                     failedCount === 1 ? 'file could' : 'files could'
                   } not be added${firstImportError ? ` (${firstImportError})` : ''}.`
                 : '',
+              scanWarnings,
             ]
               .filter(Boolean)
               .join(' '),
           );
-        } else if (active && isManualScan) {
-          setNotice('Folder scan complete. No new audio files were found.');
+        } else if (active && (isManualScan || directoryScanFailures > 0)) {
+          setNotice(
+            `Folder scan complete. No new audio files were found.${scanWarnings ? ` ${scanWarnings}` : ''}`,
+          );
         }
       } catch (error) {
         if (active) {
@@ -3310,6 +3647,11 @@ function MusicPlayer() {
         if (active) {
           setIsScanningDropFolder(false);
           if (isManualScan) setDropFolderScanProgress(null);
+        }
+        dropFolderScanLockRef.current = false;
+        if (dropFolderScanQueuedRef.current) {
+          dropFolderScanQueuedRef.current = false;
+          setDropFolderScanRequest((request) => request + 1);
         }
       }
     };
@@ -3325,6 +3667,7 @@ function MusicPlayer() {
     ignoredDropSources,
     importAudioFiles,
     isLoading,
+    persistImportedTracks,
   ]);
 
   const changeTrackArtwork = async (track: Track) => {

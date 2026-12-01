@@ -4,6 +4,7 @@ import type { VlcStreamPlayerProps } from "./VlcStreamPlayer.types";
 
 export default function VlcStreamPlayer({
   uri,
+  playbackOptions,
   paused,
   retryKey,
   style,
@@ -11,10 +12,29 @@ export default function VlcStreamPlayer({
   onLoading,
   onPlaying,
 }: VlcStreamPlayerProps) {
-  const source = useMemo(() => ({ uri }), [uri]);
+  const source = useMemo(() => {
+    const headers = { ...(playbackOptions?.headers ?? {}) };
+    if (playbackOptions?.referrer) headers.Referer = playbackOptions.referrer;
+    if (playbackOptions?.userAgent) headers["User-Agent"] = playbackOptions.userAgent;
+    const initOptions = [
+      ...(playbackOptions?.referrer
+        ? [`--http-referrer=${playbackOptions.referrer}`]
+        : []),
+      ...(playbackOptions?.userAgent
+        ? [`--http-user-agent=${playbackOptions.userAgent}`]
+        : []),
+    ];
+    return {
+      uri,
+      headers,
+      ...(initOptions.length > 0 ? { initOptions } : {}),
+    };
+  }, [playbackOptions, uri]);
   const loadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const terminalAttemptRef = useRef(false);
 
   useEffect(() => {
+    terminalAttemptRef.current = false;
     if (paused) {
       if (loadingTimer.current) clearTimeout(loadingTimer.current);
       loadingTimer.current = null;
@@ -25,6 +45,8 @@ export default function VlcStreamPlayer({
     if (loadingTimer.current) clearTimeout(loadingTimer.current);
     loadingTimer.current = setTimeout(() => {
       loadingTimer.current = null;
+      if (terminalAttemptRef.current) return;
+      terminalAttemptRef.current = true;
       onError("VLC timed out while opening this stream.");
     }, 15_000);
     return () => {
@@ -44,6 +66,8 @@ export default function VlcStreamPlayer({
       onError={() => {
         if (loadingTimer.current) clearTimeout(loadingTimer.current);
         loadingTimer.current = null;
+        if (terminalAttemptRef.current) return;
+        terminalAttemptRef.current = true;
         onLoading(false);
         onPlaying(false);
         onError("VLC could not play this stream.");

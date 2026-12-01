@@ -19,6 +19,17 @@ export type Channel = {
   language?: string;
   fallbackUrls?: string[];
   streamError?: string;
+  playbackOptions?: {
+    headers?: Record<string, string>;
+    referrer?: string;
+    userAgent?: string;
+    inputstreamAddon?: string;
+    drm?: {
+      method?: string;
+      keyUri?: string;
+      licenseUri?: string;
+    };
+  };
 };
 
 const MAX_PLAYLIST_CHARS = 3_000_000;
@@ -35,10 +46,12 @@ export type ParsedM3uEntry = Omit<
 > & { rawUrl: string };
 
 function normalizeIdentity(value: string | undefined): string {
+  "worklet";
   return value?.normalize("NFKC").trim().toLowerCase() ?? "";
 }
 
 function stableHash(value: string): string {
+  "worklet";
   let hash = 0x811c9dc5;
   for (let index = 0; index < value.length; index += 1) {
     hash ^= value.charCodeAt(index);
@@ -50,6 +63,7 @@ function stableHash(value: string): string {
 function channelVariantKey(
   channel: Pick<Channel, "sourceId" | "tvgId" | "name" | "group">,
 ): string {
+  "worklet";
   const tvgId = normalizeIdentity(channel.tvgId);
   return tvgId
     ? `source:${normalizeIdentity(channel.sourceId)}|id:${tvgId}`
@@ -84,6 +98,7 @@ export function validateHttpUrl(value: string): string {
 }
 
 export function validateStreamUrl(value: string): string {
+  "worklet";
   let parsed: URL;
   if (/[\u0000-\u0020\u007f]/.test(value)) {
     throw new Error("Stream URLs cannot contain spaces or control characters.");
@@ -123,6 +138,7 @@ export function parseM3uWithDiagnostics(
   sourceId: string,
   baseUrl?: string,
 ): ParsedM3u {
+  "worklet";
   if (contents.length > MAX_PLAYLIST_CHARS) {
     throw new Error("This playlist is too large to import (maximum 3 MB).");
   }
@@ -143,11 +159,13 @@ export function parseM3uEntries(
   const lines = contents.replace(/^\uFEFF/, "").split(/\r?\n/);
   const entries: ParsedM3uEntry[] = [];
   let pending: Omit<ParsedM3uEntry, "rawUrl" | "streamError"> | undefined;
+  let pendingPlaybackOptions: NonNullable<Channel["playbackOptions"]> | undefined;
   let invalidStreams = 0;
   const appendChannel = (rawUrl: string, streamError?: string) => {
     if (!pending) return;
     entries.push({
       ...pending,
+      ...(pendingPlaybackOptions ? { playbackOptions: pendingPlaybackOptions } : {}),
       rawUrl,
       ...(streamError ? { streamError } : {}),
     });
@@ -165,6 +183,7 @@ export function parseM3uEntries(
 
     if (line.startsWith("#EXTINF:")) {
       markPendingInvalid("Missing stream URL.");
+      pendingPlaybackOptions = undefined;
       const comma = findTitleSeparator(line);
       const metadata = comma < 0 ? line : line.slice(0, comma);
       const title = comma < 0 ? "" : line.slice(comma + 1).trim();
@@ -184,6 +203,79 @@ export function parseM3uEntries(
         language: attributes["tvg-language"] || attributes["language"] ||
           undefined,
       };
+      continue;
+    }
+
+    if (pending && line.startsWith("#EXTHTTP:")) {
+      try {
+        const parsed = JSON.parse(line.slice("#EXTHTTP:".length));
+        if (parsed && typeof parsed === "object") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.headers = Object.fromEntries(
+            Object.entries(parsed)
+              .filter(([, value]) => typeof value === "string")
+              .map(([key, value]) => [key, value as string]),
+          );
+        }
+      } catch {
+        // Keep the channel usable if provider-specific JSON is malformed.
+      }
+      continue;
+    }
+
+    if (pending && line.startsWith("#EXTVLCOPT:")) {
+      const directive = line.slice("#EXTVLCOPT:".length);
+      const separator = directive.indexOf("=");
+      if (separator > 0) {
+        const key = directive.slice(0, separator).trim().toLowerCase();
+        const value = directive.slice(separator + 1).trim();
+        if (key === "http-referrer" || key === "referrer") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.referrer = value;
+        } else if (key === "http-user-agent" || key === "user-agent") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.userAgent = value;
+        } else if (key.startsWith("http-header")) {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.headers ??= {};
+          const headerSeparator = value.indexOf(":");
+          if (headerSeparator > 0) {
+            pendingPlaybackOptions.headers[
+              value.slice(0, headerSeparator).trim()
+            ] = value.slice(headerSeparator + 1).trim();
+          }
+        }
+      }
+      continue;
+    }
+
+    if (pending && line.startsWith("#KODIPROP:")) {
+      const directive = line.slice("#KODIPROP:".length);
+      const separator = directive.indexOf("=");
+      if (separator > 0) {
+        const key = directive.slice(0, separator).trim().toLowerCase();
+        const value = directive.slice(separator + 1).trim();
+        if (key === "inputstreamaddon") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.inputstreamAddon = value;
+        } else if (key === "license_key" || key === "license-key") {
+          pendingPlaybackOptions ??= {};
+          pendingPlaybackOptions.drm ??= {};
+          pendingPlaybackOptions.drm.licenseUri = value;
+        }
+      }
+      continue;
+    }
+
+    if (pending && line.startsWith("#EXT-X-KEY:")) {
+      const attributes = Object.fromEntries(
+        [...line.slice("#EXT-X-KEY:".length).matchAll(/([\w-]+)=("([^"]*)"|([^,]*))/g)]
+          .map((match) => [match[1].toUpperCase(), match[3] ?? match[4] ?? ""]),
+      );
+      pendingPlaybackOptions ??= {};
+      pendingPlaybackOptions.drm ??= {};
+      pendingPlaybackOptions.drm.method = attributes.METHOD;
+      if (attributes.URI) pendingPlaybackOptions.drm.keyUri = attributes.URI;
       continue;
     }
 
@@ -209,6 +301,7 @@ export function finalizeM3uEntries(
   baseUrl: string | undefined,
   invalidStreams: number,
 ): ParsedM3u {
+  "worklet";
   const channels: Omit<Channel, "id" | "sourceId" | "fallbackUrls">[] = [];
   for (const { rawUrl, streamError, ...entry } of entries) {
     if (streamError) {
@@ -244,6 +337,7 @@ export function finalizeM3uChannels(
   sourceId: string,
   invalidStreams: number,
 ): ParsedM3u {
+  "worklet";
   const identityCounts = new Map<string, number>();
   const channelsWithIds = channels.map((channel) => {
     const channelWithSource = { ...channel, sourceId };

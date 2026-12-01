@@ -6,12 +6,14 @@ import MediaFileReader from 'jsmediatags/build2/MediaFileReader';
 
 import type { Track, TrackMetadata } from './musicTypes';
 import { saveWebArtwork } from '../webAudioLibrary';
+import { withTimeout } from './withTimeout';
 
 export const TRACK_METADATA_VERSION = 5;
 
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MAX_ARTWORK_BYTES = 12 * 1024 * 1024;
 const MAX_METADATA_RANGE_BYTES = 16 * 1024 * 1024;
+const METADATA_READ_TIMEOUT_MS = 15_000;
 
 type MetadataBlobReader = new (blob: Blob) => unknown;
 type MetadataReaderCallbacks = {
@@ -240,16 +242,17 @@ export async function saveTrackArtwork(
   }
 }
 
-function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
-  return new Promise((resolve, reject) => {
-    const releaseReader = () => {
-      const reader = metadataReaders.get(file);
-      if (reader) {
-        if (reader instanceof ExpoFileReader) reader.close();
-        metadataReaders.delete(file);
-      }
-    };
+function releaseMetadataReader(file: Blob) {
+  const reader = metadataReaders.get(file);
+  try {
+    if (reader instanceof ExpoFileReader) reader.close();
+  } finally {
+    metadataReaders.delete(file);
+  }
+}
 
+function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
+  const operation = new Promise<ParsedAudioTags>((resolve, reject) => {
     try {
       const FileReader: MetadataBlobReader =
         Platform.OS === 'web' ? BlobFileReader : ExpoFileReader;
@@ -258,7 +261,7 @@ function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
         .read({
           onSuccess: (result) => {
             try {
-              releaseReader();
+              releaseMetadataReader(file);
               resolve(result);
             } catch (error) {
               reject(error);
@@ -266,7 +269,7 @@ function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
           },
           onError: (error) => {
             try {
-              releaseReader();
+              releaseMetadataReader(file);
               reject(error);
             } catch (releaseError) {
               reject(releaseError);
@@ -275,13 +278,20 @@ function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
         });
     } catch (error) {
       try {
-        releaseReader();
+        releaseMetadataReader(file);
         reject(error);
       } catch (releaseError) {
         reject(releaseError);
       }
     }
   });
+
+  return withTimeout(
+    operation,
+    METADATA_READ_TIMEOUT_MS,
+    'Reading audio tags timed out.',
+    () => releaseMetadataReader(file),
+  );
 }
 
 export async function readTrackMetadata(

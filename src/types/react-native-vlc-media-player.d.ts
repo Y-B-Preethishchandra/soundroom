@@ -3,7 +3,11 @@ declare module "react-native-vlc-media-player" {
   import type { StyleProp, ViewStyle } from "react-native";
 
   export const VLCPlayer: ComponentType<{
-    source: { uri: string };
+    source: {
+      uri: string;
+      headers?: Record<string, string>;
+      initOptions?: string[];
+    };
     style: StyleProp<ViewStyle>;
     paused: boolean;
     autoplay: boolean;

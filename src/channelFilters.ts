@@ -3,12 +3,8 @@ import type { Channel } from "./playlist";
 export type ChannelSortOrder = "asc" | "desc";
 export type ChannelMetadataField = "country" | "language";
 
-const nameCollator = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: "base",
-});
-
 function normalizeText(value: string): string {
+  "worklet";
   return value
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -19,6 +15,7 @@ function normalizeText(value: string): string {
 }
 
 function metadataValues(value: string | undefined): string[] {
+  "worklet";
   return value?.split(/[,;|]/).map((part) => part.trim()).filter(Boolean) ??
     [];
 }
@@ -28,6 +25,7 @@ function isWithinEditDistance(
   right: string,
   maximumDistance: number,
 ): boolean {
+  "worklet";
   if (Math.abs(left.length - right.length) > maximumDistance) return false;
 
   let previousPrevious: number[] | undefined;
@@ -68,6 +66,7 @@ function isWithinEditDistance(
 }
 
 function fuzzyWordMatch(query: string, word: string): boolean {
+  "worklet";
   if (word.includes(query)) return true;
 
   const maximumDistance = query.length >= 7 ? 2 : query.length >= 4 ? 1 : 0;
@@ -96,6 +95,7 @@ function fuzzyWordMatch(query: string, word: string): boolean {
 }
 
 export function fuzzyChannelNameMatch(name: string, query: string): boolean {
+  "worklet";
   const normalizedName = normalizeText(name);
   const normalizedQuery = normalizeText(query);
   if (!normalizedQuery) return true;
@@ -111,6 +111,7 @@ export function getChannelMetadataOptions(
   channels: Channel[],
   field: ChannelMetadataField,
 ): string[] {
+  "worklet";
   const uniqueValues = new Map<string, string>();
   for (const channel of channels) {
     for (const value of metadataValues(channel[field])) {
@@ -118,19 +119,36 @@ export function getChannelMetadataOptions(
       if (key && !uniqueValues.has(key)) uniqueValues.set(key, value);
     }
   }
-  return [...uniqueValues.values()].sort(nameCollator.compare);
+  const collator = new Intl.Collator(undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
+  return [...uniqueValues.values()].sort(collator.compare);
 }
+
+export type ChannelViewFilters = {
+  query: string;
+  country: string | null;
+  language: string | null;
+  sortOrder: ChannelSortOrder;
+};
+
+export type ChannelView = {
+  countryOptions: string[];
+  languageOptions: string[];
+  visibleChannels: Channel[];
+};
 
 export function filterAndSortChannels(
   channels: Channel[],
-  filters: {
-    query: string;
-    country: string | null;
-    language: string | null;
-    sortOrder: ChannelSortOrder;
-  },
+  filters: ChannelViewFilters,
 ): Channel[] {
+  "worklet";
   const query = normalizeText(filters.query);
+  const collator = new Intl.Collator(undefined, {
+    numeric: true,
+    sensitivity: "base",
+  });
   const matchesMetadata = (
     value: string | undefined,
     selectedValue: string | null,
@@ -151,10 +169,26 @@ export function filterAndSortChannels(
         matchesMetadata(channel.language, filters.language);
     })
     .sort((first, second) => {
-      const nameOrder = nameCollator.compare(first.name, second.name);
+      const nameOrder = collator.compare(first.name, second.name);
       if (nameOrder !== 0) {
         return filters.sortOrder === "asc" ? nameOrder : -nameOrder;
       }
       return first.id.localeCompare(second.id);
     });
+}
+
+export function deriveChannelView(
+  channels: Channel[],
+  activeSourceId: string,
+  filters: ChannelViewFilters,
+): ChannelView {
+  "worklet";
+  const sourceChannels = activeSourceId === "all"
+    ? channels
+    : channels.filter((channel) => channel.sourceId === activeSourceId);
+  return {
+    countryOptions: getChannelMetadataOptions(sourceChannels, "country"),
+    languageOptions: getChannelMetadataOptions(sourceChannels, "language"),
+    visibleChannels: filterAndSortChannels(sourceChannels, filters),
+  };
 }

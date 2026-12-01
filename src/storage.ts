@@ -3,6 +3,7 @@ import type { PlaylistSource } from "./playlist";
 
 export const PLAYLISTS_KEY = "@iptv-player/sources";
 export const GUIDES_KEY = "@iptv-player/guides";
+export const FAVORITES_KEY = "@iptv-player/favorites";
 export const SETTINGS_KEY = "@iptv-player/settings";
 export const STORAGE_SCHEMA_KEY = "@iptv-player/schema-version";
 export const STORAGE_SCHEMA_VERSION = 1;
@@ -24,6 +25,7 @@ export const DEFAULT_SETTINGS: PlayerSettings = {
 export type MigratedStorage = {
   sources: PlaylistSource[];
   guides: GuideSource[];
+  favoriteChannelIds: string[];
   settings: PlayerSettings;
   writes: Record<string, string>;
 };
@@ -89,6 +91,25 @@ function readArray<T>(
   return { values, canonical, changed: raw !== canonical };
 }
 
+function readStringArray(raw: string | null): {
+  values: string[];
+  canonical: string;
+  changed: boolean;
+} {
+  let parsed: unknown;
+  try {
+    parsed = raw === null ? [] : JSON.parse(raw);
+  } catch {
+    parsed = [];
+  }
+
+  const values = Array.isArray(parsed)
+    ? [...new Set(parsed.filter(isNonEmptyString))]
+    : [];
+  const canonical = JSON.stringify(values);
+  return { values, canonical, changed: raw !== canonical };
+}
+
 function readSettings(raw: string | null): {
   value: PlayerSettings;
   canonical: string;
@@ -130,6 +151,7 @@ export function migrateStoredData(
 ): MigratedStorage {
   const playlists = readArray(values[PLAYLISTS_KEY] ?? null, validSource);
   const guides = readArray(values[GUIDES_KEY] ?? null, validGuide);
+  const favorites = readStringArray(values[FAVORITES_KEY] ?? null);
   const settings = readSettings(values[SETTINGS_KEY] ?? null);
   const oldVersion = Number(values[STORAGE_SCHEMA_KEY] ?? "");
   const requiresMigration = oldVersion !== STORAGE_SCHEMA_VERSION;
@@ -141,6 +163,9 @@ export function migrateStoredData(
   if (guides.changed || requiresMigration) {
     writes[GUIDES_KEY] = guides.canonical;
   }
+  if (favorites.changed || requiresMigration) {
+    writes[FAVORITES_KEY] = favorites.canonical;
+  }
   if (settings.changed || requiresMigration) {
     writes[SETTINGS_KEY] = settings.canonical;
   }
@@ -151,6 +176,7 @@ export function migrateStoredData(
   return {
     sources: playlists.values,
     guides: guides.values,
+    favoriteChannelIds: favorites.values,
     settings: settings.value,
     writes,
   };

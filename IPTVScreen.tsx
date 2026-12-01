@@ -6,6 +6,8 @@ import {
   useVideoPlayer,
   VideoAirPlayButton,
   VideoView,
+  type DRMOptions,
+  type VideoSource,
 } from "expo-video";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -29,10 +31,12 @@ import {
   type PlaylistSource,
   validateHttpUrl,
 } from "./src/playlist";
-import { parseM3uParallel } from "./src/playlistProcessing";
 import {
-  filterAndSortChannels,
-  getChannelMetadataOptions,
+  parseM3uParallel,
+  processChannelView,
+  serializePlaylistSources,
+} from "./src/playlistProcessing";
+import {
   type ChannelMetadataField,
   type ChannelSortOrder,
 } from "./src/channelFilters";
@@ -44,6 +48,7 @@ import {
   type Programme,
 } from "./src/guide";
 import {
+  FAVORITES_KEY,
   GUIDES_KEY,
   migrateStoredData,
   PLAYLISTS_KEY,
@@ -51,6 +56,10 @@ import {
   STORAGE_SCHEMA_KEY,
   type PlayerSettings,
 } from "./src/storage";
+import {
+  readPersistentValue,
+  writePersistentValue,
+} from "./src/persistentStorage";
 import { THEME_COLORS, type ThemeMode } from "./theme";
 
 type IPTVColors = {
@@ -94,6 +103,32 @@ type ChannelFilterPicker = ChannelMetadataField | "playlist";
 
 function isNativePlayerUrl(url: string): boolean {
   return url.startsWith("http://") || url.startsWith("https://");
+}
+
+function buildVideoSource(channel: Channel, url: string): VideoSource {
+  const options = channel.playbackOptions;
+  const headers = { ...(options?.headers ?? {}) };
+  if (options?.referrer) headers.Referer = options.referrer;
+  if (options?.userAgent) headers["User-Agent"] = options.userAgent;
+
+  let drm: DRMOptions | undefined;
+  const licenseServer = options?.drm?.licenseUri;
+  if (licenseServer) {
+    const method = options.drm?.method?.toUpperCase() ?? "";
+    const type =
+      method.includes("FAIRPLAY") ? "fairplay" :
+      method.includes("WIDEVINE") ? "widevine" :
+      method.includes("PLAYREADY") ? "playready" :
+      method.includes("CLEARKEY") ? "clearkey" :
+      undefined;
+    if (type) drm = { type, licenseServer, headers };
+  }
+
+  return {
+    uri: url,
+    headers,
+    ...(drm ? { drm } : {}),
+  };
 }
 
 async function fetchText(url: string, name: string): Promise<string> {
@@ -237,6 +272,9 @@ export default function IPTVScreen({
   const [sources, setSources] = useState<PlaylistSource[]>([]);
   const sourcesRef = useRef<PlaylistSource[]>([]);
   const [loadedSources, setLoadedSources] = useState<LoadedSource[]>([]);
+  const [favoriteChannelIds, setFavoriteChannelIds] = useState<string[]>([]);
+  const favoriteChannelIdsRef = useRef<string[]>([]);
+  const favoriteWriteQueueRef = useRef(Promise.resolve());
   const [guideSources, setGuideSources] = useState<GuideSource[]>([]);
   const guideSourcesRef = useRef<GuideSource[]>([]);
   const [loadedGuides, setLoadedGuides] = useState<LoadedGuide[]>([]);
@@ -253,6 +291,9 @@ export default function IPTVScreen({
   );
   const [countryFilter, setCountryFilter] = useState<string | null>(null);
   const [languageFilter, setLanguageFilter] = useState<string | null>(null);
+  const [countryOptions, setCountryOptions] = useState<string[]>([]);
+  const [languageOptions, setLanguageOptions] = useState<string[]>([]);
+  const [visibleChannels, setVisibleChannels] = useState<Channel[]>([]);
   const [filterPicker, setFilterPicker] = useState<ChannelFilterPicker | null>(
     null,
   );
@@ -267,7 +308,7 @@ export default function IPTVScreen({
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCasting, setIsCasting] = useState(false);
   const [vlcPlayback, setVlcPlayback] = useState<
-    { channelId: string; url: string } | null
+    { channelId: string; url: string; candidateIndex: number } | null
   >(null);
   const [vlcIsPlaying, setVlcIsPlaying] = useState(false);
   const [vlcIsLoading, setVlcIsLoading] = useState(false);
@@ -294,8 +335,7 @@ export default function IPTVScreen({
   }, [theme]);
   const styles = useMemo(() => createStyles(colors), [colors]);
   const networkState = Network.useNetworkState();
-  const isOffline = networkState.isConnected === false ||
-    networkState.isInternetReachable === false;
+  const isOffline = networkState.isConnected === false;
 
   const updateSettings = (patch: Partial<PlayerSettings>) => {
     const next = { ...settingsRef.current, ...patch };
@@ -319,54 +359,128 @@ export default function IPTVScreen({
   }, [settings]);
 
   const persistSources = async (next: PlaylistSource[]) => {
-    await AsyncStorage.setItem(PLAYLISTS_KEY, JSON.stringify(next));
+    refreshGenerationRef.current += 1;
+    const serialized = await serializePlaylistSources(next);
+    await writePersistentValue(
+      AsyncStorage,
+      PLAYLISTS_KEY,
+      serialized,
+    );
     sourcesRef.current = next;
     setSources(next);
   };
 
   const persistGuideSources = async (next: GuideSource[]) => {
-    await AsyncStorage.setItem(GUIDES_KEY, JSON.stringify(next));
+    refreshGenerationRef.current += 1;
+    await writePersistentValue(
+      AsyncStorage,
+      GUIDES_KEY,
+      JSON.stringify(next),
+    );
     guideSourcesRef.current = next;
     setGuideSources(next);
+  };
+
+  const saveFavoriteChannelIds = (next: string[]) => {
+    favoriteChannelIdsRef.current = next;
+    setFavoriteChannelIds(next);
+
+    const save = favoriteWriteQueueRef.current.then(() =>
+      writePersistentValue(AsyncStorage, FAVORITES_KEY, JSON.stringify(next))
+    );
+    favoriteWriteQueueRef.current = save.catch(() => undefined);
+    void save.catch((saveError: unknown) => {
+      setError(
+        saveError instanceof Error
+          ? `Could not save favourite channels: ${saveError.message}`
+          : "Could not save favourite channels.",
+      );
+    });
+  };
+
+  const toggleFavorite = (channelId: string) => {
+    const next = new Set(favoriteChannelIdsRef.current);
+    if (next.has(channelId)) next.delete(channelId);
+    else next.add(channelId);
+    saveFavoriteChannelIds([...next]);
   };
 
   const allChannels = useMemo(
     () => loadedSources.flatMap(({ channels }) => channels),
     [loadedSources],
   );
-  const sourceChannels = useMemo(
-    () =>
-      settings.activeSourceId === "all"
-        ? allChannels
-        : allChannels.filter((channel) =>
-          channel.sourceId === settings.activeSourceId
-        ),
-    [allChannels, settings.activeSourceId],
+  useEffect(() => {
+    const selectedChannelId = settingsRef.current.selectedChannelId;
+    if (
+      selectedChannelId &&
+      !allChannels.some((channel) => channel.id === selectedChannelId)
+    ) {
+      updateSettings({ selectedChannelId: null });
+    }
+  }, [allChannels]);
+  const favoriteChannelIdSet = useMemo(
+    () => new Set(favoriteChannelIds),
+    [favoriteChannelIds],
   );
-  const countryOptions = useMemo(
-    () => getChannelMetadataOptions(sourceChannels, "country"),
-    [sourceChannels],
-  );
-  const languageOptions = useMemo(
-    () => getChannelMetadataOptions(sourceChannels, "language"),
-    [sourceChannels],
-  );
-  const visibleChannels = useMemo(
-    () =>
-      filterAndSortChannels(sourceChannels, {
+  const favoriteChannels = useMemo(() => {
+    return allChannels.filter((channel) =>
+      favoriteChannelIdSet.has(channel.id)
+    );
+  }, [allChannels, favoriteChannelIdSet]);
+  useEffect(() => {
+    let cancelled = false;
+    const timeout = setTimeout(() => {
+      void processChannelView(allChannels, settings.activeSourceId, {
         query: settings.search,
         country: countryFilter,
         language: languageFilter,
         sortOrder: channelSortOrder,
-      }),
-    [
-      channelSortOrder,
-      countryFilter,
-      languageFilter,
-      settings.search,
-      sourceChannels,
-    ],
-  );
+      }).then((view) => {
+        if (cancelled) return;
+        setCountryOptions(view.countryOptions);
+        setLanguageOptions(view.languageOptions);
+        setVisibleChannels(view.visibleChannels);
+      }).catch((processingError: unknown) => {
+        if (cancelled) return;
+        setError(
+          processingError instanceof Error
+            ? `Could not prepare the channel list: ${processingError.message}`
+            : "Could not prepare the channel list.",
+        );
+      });
+    }, 100);
+    return () => {
+      cancelled = true;
+      clearTimeout(timeout);
+    };
+  }, [
+    allChannels,
+    channelSortOrder,
+    countryFilter,
+    languageFilter,
+    settings.activeSourceId,
+    settings.search,
+  ]);
+  useEffect(() => {
+    if (
+      countryFilter &&
+      !countryOptions.some(
+        (option) => option.toLocaleLowerCase() === countryFilter.toLocaleLowerCase(),
+      )
+    ) {
+      setCountryFilter(null);
+    }
+  }, [countryFilter, countryOptions]);
+  useEffect(() => {
+    if (
+      languageFilter &&
+      !languageOptions.some(
+        (option) => option.toLocaleLowerCase() === languageFilter.toLocaleLowerCase(),
+      )
+    ) {
+      setLanguageFilter(null);
+    }
+  }, [languageFilter, languageOptions]);
   const selectedChannel =
     allChannels.find((channel) => channel.id === settings.selectedChannelId) ??
       null;
@@ -448,6 +562,8 @@ export default function IPTVScreen({
   const activeStreamUrlRef = useRef<string | null>(null);
   const sourceLoadingRef = useRef(false);
   const loadedSourceKeyRef = useRef<string | null>(null);
+  const vlcDesiredPlayingRef = useRef(false);
+  const refreshGenerationRef = useRef(0);
 
   useEffect(() => {
     player.timeUpdateEventInterval =
@@ -483,6 +599,7 @@ export default function IPTVScreen({
       loadedSourceKeyRef.current = selectedSourceKey;
       player.pause();
       setVlcPlayback(null);
+      vlcDesiredPlayingRef.current = false;
       setVlcIsPlaying(false);
       setVlcIsLoading(false);
       setVlcError(selectedChannel.streamError);
@@ -497,6 +614,9 @@ export default function IPTVScreen({
         vlcPlayback?.channelId !== selectedChannel.id
       ) {
         player.play();
+      } else if (isUsingVlc) {
+        setVlcIsPlaying(vlcDesiredPlayingRef.current);
+        player.pause();
       } else {
         player.pause();
       }
@@ -515,6 +635,7 @@ export default function IPTVScreen({
     loadedSourceKeyRef.current = selectedSourceKey;
     activeStreamUrlRef.current = selectedChannel.url;
     setVlcError("");
+    vlcDesiredPlayingRef.current = false;
     setVlcIsPlaying(false);
     setVlcIsLoading(false);
     setVlcPlayback(null);
@@ -522,7 +643,9 @@ export default function IPTVScreen({
       setVlcPlayback({
         channelId: selectedChannel.id,
         url: selectedChannel.url,
+        candidateIndex: 0,
       });
+      vlcDesiredPlayingRef.current = true;
       setVlcIsPlaying(true);
       setVlcIsLoading(true);
       player.pause();
@@ -539,7 +662,7 @@ export default function IPTVScreen({
         prioritizeTimeOverSizeThreshold: true,
       };
     }
-    player.replace(selectedChannel.url);
+    player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
     return cleanup;
   }, [
@@ -571,18 +694,24 @@ export default function IPTVScreen({
           streamIndexRef.current = nextIndex;
           activeStreamUrlRef.current = streamUrls[nextIndex];
           if (!isNativePlayerUrl(streamUrls[nextIndex])) {
-            setVlcPlayback({ channelId: selectedChannel.id, url: streamUrls[nextIndex] });
+            setVlcPlayback({
+              channelId: selectedChannel.id,
+              url: streamUrls[nextIndex],
+              candidateIndex: nextIndex,
+            });
+            vlcDesiredPlayingRef.current = true;
             setVlcError("");
             setVlcIsLoading(true);
             setVlcIsPlaying(true);
           } else {
-            player.replace(streamUrls[nextIndex]);
+            player.replace(buildVideoSource(selectedChannel, streamUrls[nextIndex]));
             player.play();
           }
         } else {
           setVlcPlayback({
             channelId: selectedChannel.id,
             url: activeStreamUrlRef.current ?? selectedChannel.url,
+            candidateIndex: streamIndexRef.current,
           });
           setVlcError("");
           setVlcIsLoading(true);
@@ -654,7 +783,10 @@ export default function IPTVScreen({
         }
         setIsRetrying(true);
         if (activeStreamUrlRef.current) {
-          player.replace(activeStreamUrlRef.current);
+          player.replace(buildVideoSource(
+            selectedChannel,
+            activeStreamUrlRef.current,
+          ));
           player.play();
         }
       }, delay);
@@ -676,6 +808,7 @@ export default function IPTVScreen({
           setVlcPlayback({
             channelId: selectedChannel.id,
             url: streamUrls[nextStreamIndex],
+            candidateIndex: nextStreamIndex,
           });
           setVlcError("");
           setVlcIsPlaying(true);
@@ -695,7 +828,7 @@ export default function IPTVScreen({
         }…`,
       );
       setIsRetrying(true);
-      player.replace(streamUrls[nextStreamIndex]);
+      player.replace(buildVideoSource(selectedChannel, streamUrls[nextStreamIndex]));
       player.play();
       return;
     }
@@ -704,6 +837,7 @@ export default function IPTVScreen({
       setVlcPlayback({
         channelId: selectedChannel.id,
         url: activeStreamUrlRef.current ?? selectedChannel.url,
+        candidateIndex: streamIndexRef.current,
       });
       setVlcError("");
       setVlcIsPlaying(true);
@@ -732,6 +866,7 @@ export default function IPTVScreen({
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     retryTimerRef.current = null;
     if (isUsingVlc && vlcStreamUrl) {
+      vlcDesiredPlayingRef.current = true;
       setVlcError("");
       setVlcIsPlaying(true);
       setVlcIsLoading(true);
@@ -748,7 +883,7 @@ export default function IPTVScreen({
     if (Platform.OS !== "web") player.maxResolution = null;
     setRecoveryMessage("Retrying the primary stream…");
     setIsRetrying(true);
-    player.replace(selectedChannel.url);
+    player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
   };
 
@@ -781,17 +916,21 @@ export default function IPTVScreen({
       selectedChannel.url,
       ...(selectedChannel.fallbackUrls ?? []),
     ];
-    const currentUrl =
+    const currentIndex =
       vlcPlayback?.channelId === selectedChannel.id
-        ? vlcPlayback.url
-        : selectedChannel.url;
-    const currentIndex = candidates.indexOf(currentUrl);
-    const nextIndex = currentIndex >= 0 ? currentIndex + 1 : 1;
+        ? vlcPlayback.candidateIndex
+        : streamIndexRef.current;
+    const nextIndex = Math.max(0, currentIndex) + 1;
     if (nextIndex < candidates.length) {
       const nextUrl = candidates[nextIndex];
       streamIndexRef.current = nextIndex;
       activeStreamUrlRef.current = nextUrl;
-      setVlcPlayback({ channelId: selectedChannel.id, url: nextUrl });
+      setVlcPlayback({
+        channelId: selectedChannel.id,
+        url: nextUrl,
+        candidateIndex: nextIndex,
+      });
+      vlcDesiredPlayingRef.current = true;
       setVlcRetryKey((current) => current + 1);
       setVlcError("");
       setVlcIsPlaying(true);
@@ -802,6 +941,7 @@ export default function IPTVScreen({
     }
     setVlcError(message);
     setRecoveryMessage(message);
+    vlcDesiredPlayingRef.current = false;
     setVlcIsPlaying(false);
     setVlcIsLoading(false);
     setIsRetrying(false);
@@ -813,6 +953,7 @@ export default function IPTVScreen({
   const onVlcPlaying = useCallback((playing: boolean) => {
     setVlcIsPlaying(playing);
     if (playing) {
+      vlcDesiredPlayingRef.current = true;
       setIsRetrying(false);
       setRecoveryMessage("");
     }
@@ -823,6 +964,7 @@ export default function IPTVScreen({
     guideSnapshot: GuideSource[],
     showLoading: boolean,
   ) => {
+    const refreshGeneration = ++refreshGenerationRef.current;
     if (showLoading) setIsLoading(true);
     const failures: string[] = [];
 
@@ -835,6 +977,7 @@ export default function IPTVScreen({
           guideSnapshot.map((source) => loadGuide(source, true)),
         ),
       ]);
+      if (refreshGeneration !== refreshGenerationRef.current) return;
       const refreshedPlaylists = new Map<string, LoadedSource>();
       const refreshedGuides = new Map<string, LoadedGuide>();
 
@@ -919,9 +1062,11 @@ export default function IPTVScreen({
             source.cachedContents !== currentSources[index]?.cachedContents
           )
         ) {
-          await AsyncStorage.setItem(
+          const serialized = await serializePlaylistSources(nextSources);
+          await writePersistentValue(
+            AsyncStorage,
             PLAYLISTS_KEY,
-            JSON.stringify(nextSources),
+            serialized,
           );
           sourcesRef.current = nextSources;
           setSources(nextSources);
@@ -931,7 +1076,11 @@ export default function IPTVScreen({
             source.cachedContents !== currentGuides[index]?.cachedContents
           )
         ) {
-          await AsyncStorage.setItem(GUIDES_KEY, JSON.stringify(nextGuides));
+          await writePersistentValue(
+            AsyncStorage,
+            GUIDES_KEY,
+            JSON.stringify(nextGuides),
+          );
           guideSourcesRef.current = nextGuides;
           setGuideSources(nextGuides);
         }
@@ -969,17 +1118,24 @@ export default function IPTVScreen({
     let cancelled = false;
     const restore = async () => {
       try {
-        const stored = await AsyncStorage.multiGet([
-          PLAYLISTS_KEY,
-          GUIDES_KEY,
-          SETTINGS_KEY,
-          STORAGE_SCHEMA_KEY,
+        const [playlists, guides, favorites, settings, schemaVersion] = await Promise.all([
+          readPersistentValue(AsyncStorage, PLAYLISTS_KEY),
+          readPersistentValue(AsyncStorage, GUIDES_KEY),
+          readPersistentValue(AsyncStorage, FAVORITES_KEY),
+          AsyncStorage.getItem(SETTINGS_KEY),
+          AsyncStorage.getItem(STORAGE_SCHEMA_KEY),
         ]);
-        const migrated = migrateStoredData(Object.fromEntries(stored));
+        const migrated = migrateStoredData({
+          [PLAYLISTS_KEY]: playlists,
+          [GUIDES_KEY]: guides,
+          [FAVORITES_KEY]: favorites,
+          [SETTINGS_KEY]: settings,
+          [STORAGE_SCHEMA_KEY]: schemaVersion,
+        });
         const migrationFailures: string[] = [];
         for (const [key, value] of Object.entries(migrated.writes)) {
           try {
-            await AsyncStorage.setItem(key, value);
+            await writePersistentValue(AsyncStorage, key, value);
           } catch {
             migrationFailures.push("Could not save migrated data.");
           }
@@ -1033,6 +1189,7 @@ export default function IPTVScreen({
         if (cancelled) return;
         sourcesRef.current = restoredSources;
         guideSourcesRef.current = restoredGuides;
+        favoriteChannelIdsRef.current = migrated.favoriteChannelIds;
         const restoredLoadedChannelIds = new Set(
           cachedPlaylists.flatMap((loaded) => loaded.channels.map((channel) => channel.id)),
         );
@@ -1052,6 +1209,7 @@ export default function IPTVScreen({
         settingsRef.current = normalizedSettings;
         setSources(restoredSources);
         setGuideSources(restoredGuides);
+        setFavoriteChannelIds(migrated.favoriteChannelIds);
         onSettingsChange(normalizedSettings);
         setLoadedSources(cachedPlaylists);
         setLoadedGuides(cachedGuides);
@@ -1172,6 +1330,18 @@ export default function IPTVScreen({
       setLoadedSources((current) =>
         current.filter((item) => item.source.id !== source.id)
       );
+      const removedChannelIds = new Set(
+        allChannels
+          .filter((channel) => channel.sourceId === source.id)
+          .map((channel) => channel.id),
+      );
+      if (removedChannelIds.size > 0) {
+        saveFavoriteChannelIds(
+          favoriteChannelIdsRef.current.filter((id) =>
+            !removedChannelIds.has(id)
+          ),
+        );
+      }
       if (settingsRef.current.activeSourceId === source.id) {
         selectSource("all");
       }
@@ -1210,6 +1380,78 @@ export default function IPTVScreen({
           : "Could not remove this guide.",
       );
     }
+  };
+
+  const renderChannelRow = (item: Channel, index: number) => {
+    const active = settings.selectedChannelId === item.id;
+    const isFavorite = favoriteChannelIdSet.has(item.id);
+    return (
+      <View
+        style={[
+          styles.channelRow,
+          active && styles.channelRowActive,
+        ]}
+      >
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={item.streamError
+            ? `${item.name}, error: ${item.streamError}`
+            : item.name}
+          accessibilityState={{ selected: active }}
+          onPress={() => updateSettings({ selectedChannelId: item.id })}
+          style={({ pressed }) => [
+            styles.channelRowMain,
+            pressed && styles.pressed,
+          ]}
+        >
+          <View style={styles.channelIndex}>
+            <Text style={styles.channelIndexText}>
+              {String(index + 1).padStart(2, "0")}
+            </Text>
+          </View>
+          <View style={styles.channelInfo}>
+            <Text style={styles.channelName} numberOfLines={1}>
+              {item.name}
+            </Text>
+            <Text
+              style={[
+                styles.channelMeta,
+                item.streamError && styles.channelErrorMeta,
+              ]}
+              numberOfLines={1}
+            >
+              {item.streamError
+                ? `Error: ${item.streamError}`
+                : item.group ||
+                  sources.find((source) => source.id === item.sourceId)?.name}
+            </Text>
+          </View>
+          <Text
+            style={item.streamError
+              ? styles.channelErrorLabel
+              : active
+              ? styles.playingLabel
+              : styles.rowPlay}
+          >
+            {item.streamError ? "ERROR" : active ? "PLAYING" : "▶"}
+          </Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={isFavorite
+            ? `Remove ${item.name} from favourites`
+            : `Add ${item.name} to favourites`}
+          accessibilityState={{ selected: isFavorite }}
+          onPress={() => toggleFavorite(item.id)}
+          style={({ pressed }) => [
+            styles.favoriteButton,
+            pressed && styles.pressed,
+          ]}
+        >
+          <Text style={styles.favoriteGlyph}>{isFavorite ? "★" : "☆"}</Text>
+        </Pressable>
+      </View>
+    );
   };
 
   const refreshSources = () =>
@@ -1268,6 +1510,7 @@ export default function IPTVScreen({
                         <VlcStreamPlayer
                           key={`${selectedChannel.id}:${vlcRetryKey}`}
                           uri={vlcStreamUrl}
+                          playbackOptions={selectedChannel.playbackOptions}
                           paused={!active || !vlcIsPlaying || isCasting}
                           retryKey={vlcRetryKey}
                           style={styles.video}
@@ -1396,7 +1639,9 @@ export default function IPTVScreen({
                         disabled={isCasting}
                         onPress={() => {
                           if (isUsingVlc) {
-                            setVlcIsPlaying((playing) => !playing);
+                            const nextPlaying = !vlcDesiredPlayingRef.current;
+                            vlcDesiredPlayingRef.current = nextPlaying;
+                            setVlcIsPlaying(nextPlaying);
                           } else if (isPlaying) {
                             player.pause();
                           } else {
@@ -1724,6 +1969,30 @@ export default function IPTVScreen({
 
               <View style={styles.libraryHeader}>
                 <View>
+                  <Text style={styles.sectionEyebrow}>QUICK ACCESS</Text>
+                  <Text style={styles.sectionTitle}>Favourites</Text>
+                </View>
+                <Text style={styles.countText}>
+                  {favoriteChannels.length}{" "}
+                  {favoriteChannels.length === 1 ? "channel" : "channels"}
+                </Text>
+              </View>
+
+              <FlatList
+                data={favoriteChannels}
+                keyExtractor={(item) => item.id}
+                scrollEnabled={false}
+                contentContainerStyle={styles.channelList}
+                ListEmptyComponent={
+                  <Text style={styles.favoriteEmpty}>
+                    Mark channels with the star to keep them here.
+                  </Text>
+                }
+                renderItem={({ item, index }) => renderChannelRow(item, index)}
+              />
+
+              <View style={styles.libraryHeader}>
+                <View>
                   <Text style={styles.sectionEyebrow}>YOUR LIBRARY</Text>
                   <Text style={styles.sectionTitle}>Channels</Text>
                 </View>
@@ -1852,63 +2121,7 @@ export default function IPTVScreen({
                     </Text>
                   </View>
                 }
-                renderItem={({ item, index }) => {
-                  const active = settings.selectedChannelId === item.id;
-                  return (
-                    <Pressable
-                      accessibilityRole="button"
-                      accessibilityLabel={item.streamError
-                        ? `${item.name}, error: ${item.streamError}`
-                        : item.name}
-                      accessibilityState={{ selected: active }}
-                      onPress={() =>
-                        updateSettings({ selectedChannelId: item.id })}
-                      style={({ pressed }) => [
-                        styles.channelRow,
-                        active && styles.channelRowActive,
-                        pressed && styles.pressed,
-                      ]}
-                    >
-                      <View style={styles.channelIndex}>
-                        <Text style={styles.channelIndexText}>
-                          {String(index + 1).padStart(2, "0")}
-                        </Text>
-                      </View>
-                      <View style={styles.channelInfo}>
-                        <Text style={styles.channelName} numberOfLines={1}>
-                          {item.name}
-                        </Text>
-                        <Text
-                          style={[
-                            styles.channelMeta,
-                            item.streamError && styles.channelErrorMeta,
-                          ]}
-                          numberOfLines={1}
-                        >
-                          {item.streamError
-                            ? `Error: ${item.streamError}`
-                            : item.group ||
-                              sources.find((source) =>
-                                source.id === item.sourceId
-                              )?.name}
-                        </Text>
-                      </View>
-                      <Text
-                        style={item.streamError
-                          ? styles.channelErrorLabel
-                          : active
-                          ? styles.playingLabel
-                          : styles.rowPlay}
-                      >
-                        {item.streamError
-                          ? "ERROR"
-                          : active
-                          ? "PLAYING"
-                          : "▶"}
-                      </Text>
-                    </Pressable>
-                  );
-                }}
+                renderItem={({ item, index }) => renderChannelRow(item, index)}
               />
             </View>
 
@@ -2818,19 +3031,46 @@ function createStyles(colors: IPTVColors) {
       marginTop: 4,
     },
     channelList: { paddingTop: 10 },
+    favoriteEmpty: {
+      color: colors.muted,
+      fontSize: 12,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+    },
     channelRow: {
       minHeight: 65,
       flexDirection: "row",
       alignItems: "center",
-      paddingHorizontal: 12,
       marginBottom: 5,
       borderRadius: 11,
       borderWidth: 1,
       borderColor: "transparent",
     },
+    channelRowMain: {
+      flex: 1,
+      minWidth: 0,
+      minHeight: 63,
+      flexDirection: "row",
+      alignItems: "center",
+      paddingLeft: 12,
+      paddingRight: 4,
+      borderRadius: 11,
+    },
     channelRowActive: {
       backgroundColor: colors.accentDark,
       borderColor: colors.accentBorder,
+    },
+    favoriteButton: {
+      width: 44,
+      minHeight: 54,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 10,
+    },
+    favoriteGlyph: {
+      color: colors.accent,
+      fontSize: 24,
+      lineHeight: 30,
     },
     channelIndex: {
       width: 36,

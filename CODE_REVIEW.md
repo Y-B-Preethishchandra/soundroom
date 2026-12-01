@@ -805,4 +805,762 @@ Any implementation addressing this review should meet the following:
 - Music and IPTV cache writes do not report success until persistence completes.
 - Web object URLs are revoked on library reload/unmount/track replacement.
 - Malformed saved records are validated and migrated, not partially trusted.
+
+## Second-pass runtime and lifecycle review
+
+This section supplements the earlier review with a direct trace of current
+state transitions, native lifecycle callbacks, and untested edge cases. The
+findings below are not duplicates of the earlier resolved-item table unless
+explicitly identified. They describe behavior to verify or fix in an additional
+implementation pass.
+
+### SP-M1 - Playback error handling does not advance or stop safely
+
+**Severity:** High
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2471
+
+`onAudioError` marks the track unavailable and displays a notice, but it does
+not advance the queue, clear the failed `currentTrack`, pause the active element,
+or remove the failed track from future navigation. After a missing, permission,
+unsupported, or transient source failure, the UI can continue to show the failed
+track while it is no longer able to play.
+
+**Expected behavior:** Classify the error, mark it unavailable when permanent,
+then choose the next available queue entry for a permanent failure or retry a
+bounded number of times for a transient failure. A playback-stop state must be
+shown if no next track exists. A retry or rescan action should be available for
+permission/missing-file errors.
+
+**Implementation guidance:** Centralize `nextAvailableTrackIndex` and use it
+from end-of-track, next, previous, queue removal, and error handlers. Do not
+increment completion statistics for a track that never reached EOF.
+
+### SP-M2 - Crossfade pause/cancellation can leave the incoming slot active
+
+**Severity:** High
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2158
+
+The status handler clears crossfade on `!status.playing`, restores only
+`audioRef.current` to `playerVolume`, and does not explicitly pause or mute the
+incoming slot or clear `crossfadeIncomingRef`. This state is entered when the
+user pauses/seeks, or when status reports stopped/buffering edge states.
+
+**Expected behavior:** Crossfade cancellation must identify the inactive slot,
+pause it, set its volume to zero, clear incoming/crossfade refs, and restore the
+active slot volume. Every manual track change, queue removal, pause, seek, and
+repeat change should follow the same cancellation helper.
+
+### SP-M3 - Native equalizer graph reuse is device-sensitive
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2299
+and [src/components/AudioHost.tsx](/Users/preethishchandray.b/Github/soundroom/src/components/AudioHost.tsx):1
+
+Native playback calls `createMediaElementSource` for reused `<Audio>` handles
+and can recreate a filter graph on load. Some native audio implementations bind
+a media element permanently to its first source-node graph. Recreating it after
+slot reuse can throw or produce silent audio, although the catch fallback tries
+to reconnect to `audioContext.destination`.
+
+**Expected behavior:** Equalizer setup is optional and must never affect basic
+playback. The graph for each stable slot should be created once and torn down
+predictably, or the code should use a separate known-good direct chain before
+applying filters.
+
+**Verification required:** Test on Android and iOS while changing equalizer
+settings, starting crossfade, switching slots, and changing playback while a
+previous audio element is still mounted.
+
+### SP-M4 - Restored sessions can be restored only partially
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):1773
+
+The session restore effect validates some queue and position fields but does not
+validate session format version or ensure that `currentTrackId` is present in
+the restored queue. It restores a track and position paused, but if the audio
+load callback is not delivered, `restoredPositionRef` is left waiting and the
+track state may be neither correctly loaded nor actively playing.
+
+**Expected behavior:** A restore should contain a version, validated unique
+queue IDs, a current track present in that queue, and a position bounded to a
+known duration. It should not auto-play unless the implementation explicitly
+restores a prior playing intent.
+
+### SP-M5 - Android notification stop/dismiss behavior is incomplete
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2610
+
+Notification stop and dismissed events both pause only. They do not hide the
+notification for stop, cancel crossfade/gapless work, flush listening analytics,
+or clear stale incoming-slot state. A user closing notification controls may
+then see stale playback controls reappear after the next status bridge update.
+
+**Expected behavior:** Separate pause, stop, and dismiss callbacks. Stop and
+dismiss are terminal UI actions and must hide controls; pause retains the
+track/position.
+
+### SP-M6 - Shuffles and repeat-all can still reintroduce unavailable tracks
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):1884
+
+Although `setPlaybackQueueSynced` filters unavailable entries, direct queue
+helpers and some queue merge paths may set queue state outside that helper.
+An unavailable track that becomes stale after a permission loss can remain in
+`playbackQueueRef` until a later sync.
+
+**Expected behavior:** Make `playbackQueueRef` and React state the same validated
+queue at every mutation boundary. Navigation should always find the next/previous
+available track and repeat-all should wrap only over available entries.
+
+### SP-M7 - Drop-folder and foreground scans can overlap or repeat work
+
+**Severity:** Medium
+
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):3280
+and [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):3307
+
+Watcher events, five-minute polling, app foreground state, and manual scans all
+set a scan request. `isScanningDropFolder` is React state, so a second event can
+start before state propagation. Two scans can batch the same external URI and
+copy it twice or race with metadata persistence.
+
+**Expected behavior:** Implement a synchronous ref lock around the scanner,
+coalesce requested scans, and cancel by ref rather than state alone. The UI
+should show one current scan and a queued rescan status if a change arrives
+during an active scan.
+
+### SP-M8 - M3U music playlist import is not portable
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):3836
+
+Music `.m3u8` export writes local URIs. Import performs source URI, local URI,
+full filename, or basename matching. Full URIs work only on the same device
+copy/install; basename fallback can select a wrong track in a library containing
+multiple files with identical names.
+
+**Expected behavior:** Export stable IDs plus portable metadata and a score-based
+match report, or replace the music M3U format with a versioned JSON format.
+If M3U remains supported, basename-only matching should require user review.
+
+### SP-M9 - Track removal semantics mix library removal and permanent folder ignore
+
+**Severity:** Medium
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):3633
+
+Removing a track writes `track.sourceUri` into a permanent ignore list. This
+prevents the drop folder from re-adding it, but the UI does not clearly
+distinguish remove-from-library from remove-and-ignore-forever.
+
+**Expected behavior:** Add separate actions or confirmation copy. “Remove” should
+remove library membership and queue/playlist references. “Ignore in this folder”
+should be an explicit, reversible folder preference.
+
+### SP-M10 - `formatTime` is incorrect for durations over one hour
+
+**Severity:** Low
+
+**Location:** [src/musicUtils.ts](/Users/preethishchandray.b/Github/soundroom/src/musicUtils.ts):178
+
+`formatTime(3661)` produces `61:01` instead of `1:01:01`.
+
+**Expected behavior:** Format hours as `H:MM:SS` and minutes below one hour as
+`M:SS`. This should also be covered by tests.
+
+### SP-I1 - VLC mode can remain paused after inactive-tab or casting transitions
+
+**Severity:** Critical
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):501
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):813
+
+VLC receives `paused={!active || !vlcIsPlaying || isCasting}`. Pausing VLC for
+tab inactivity or casting invokes an `onPaused` callback that sets
+`vlcIsPlaying(false)`. On resuming, the loaded-channel effect sees the same
+selected source key and can only call `player.pause()` for the Expo player or
+return for VLC; it does not restore `vlcIsPlaying(true)`.
+
+**Expected behavior:** Separate desired playback from transport pause. Returning
+to active mode should resume VLC if the user had it playing. Casting to receiver
+should either intentionally stop the local VLC instance or retain intent and
+resume on casting exit, consistently with native casting behavior.
+
+### SP-I2 - Offline state currently conflates disconnection with unreachable internet
+
+**Severity:** High
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):296
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):604
+
+`isOffline` is true when `isInternetReachable === false`. This prevents native
+stream retries for LAN-only or private-network IPTV servers, even if
+`isConnected` is true.
+
+**Expected behavior:** Use disconnection, not public internet reachability, as
+the primary offline condition. LAN streams should be retried even if the device
+reports no internet. The UI should say “network unavailable” rather than
+“internet unavailable” only for globally disconnected networks.
+
+### SP-I3 - Native loading fallback and stale native status can race VLC fallback
+
+**Severity:** High
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):604
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):697
+
+Switching from Expo video to VLC after a loading timeout does not clear every
+native retry state:
+
+- `sourceLoadingRef` may remain true,
+- native loading timers have one cleanup path,
+- an older Expo `status === "error"` event can arrive after the player switched,
+- stream, retry, and quality indexes are then shared by both player transports.
+
+**Expected behavior:** Define one transition state and atomically clear native
+retry timers, loading state, and stale status handling before selecting VLC.
+Each candidate URL should own one retry sequence and callback terminal state.
+
+### SP-I4 - Manual VLC retry does not clearly restart the primary URL
+
+**Severity:** Medium
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):779
+
+Manual VLC retry increments the remount key but does not reset
+`vlcPlayback.url` or stream/fallback indexes. The UI can say “Retrying” while
+retrying the current backup URL rather than the primary URL.
+
+**Expected behavior:** Provide explicit “retry current” and “retry primary”
+behaviors, or reset all candidate indexes and set `vlcPlayback.url` to the
+primary stream for one clearly documented manual retry action.
+
+### SP-I5 - VLC fallback progression uses `indexOf` and can select the wrong or duplicate URL
+
+**Severity:** Medium
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):820
+
+Current URL lookup uses `candidates.indexOf(currentUrl)`. Duplicate URLs,
+stale `vlcPlayback`, redirects, or a URL no longer present in the channel
+candidate list can produce a skipped or repeated fallback.
+
+**Expected behavior:** Store a candidate index in playback state/ref and advance
+it monotonically. Deduplicate candidates at construction or explicitly document
+that duplicate entries are separate provider endpoints.
+
+### SP-I6 - Refresh race can overwrite newer refresh state or stale-remove a source
+
+**Severity:** High
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):870
+
+Refresh snapshots are loaded and written asynchronously. Multiple refresh calls
+can complete out of order and call `setSources`/`setLoadedSources` with stale
+snapshots. Adding/removing a source during refresh is also not generation-safe.
+
+**Expected behavior:** Serialize refresh or use a monotonically increasing
+generation. Only the latest refresh may publish state, and source removals should
+cancel or invalidate in-flight results for that source.
+
+### SP-I7 - Refresh can change channel IDs and leave a stale selected-channel setting
+
+**Severity:** Medium
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):870
+and [src/playlist.ts](/Users/preethishchandray.b/Github/soundroom/src/playlist.ts):243
+
+Channel identity is derived from source, tvg ID/name/group, and URL occurrence.
+Refresh metadata changes can alter channel IDs or fallback groups. The settings
+restoration logic reconciles only at startup, not after live refresh.
+
+**Expected behavior:** Match the old selected channel to the refreshed channel
+by stable source + tvg ID/name, update the setting to the new ID, or clear the
+selection with an explicit notice.
+
+### SP-I8 - Guide matching is name-first and can merge ambiguous programmes
+
+**Severity:** Medium
+
+**Location:** [src/guide.ts](/Users/preethishchandray.b/Github/soundroom/src/guide.ts):52
+
+If a `tvgId` is missing or mismatched, a normalized name match is used. Two
+different channels named “News” or “Sports” can receive the same guide
+programmes.
+
+**Expected behavior:** Match in priority order: exact tvg ID, source-specific
+normalized ID, name + country/language, and then name only for ambiguous
+backward compatibility. Expose ambiguous guide matches for manual review.
+
+### SP-I9 - XMLTV timezone handling silently assumes UTC for timezone-less dates
+
+**Severity:** Medium
+
+**Location:** [src/guide.ts](/Users/preethishchandray.b/Github/soundroom/src/guide.ts):69
+
+If a valid XMLTV timestamp has no offset, `parseXmltvDate` converts the fields
+through `Date.UTC`, silently treating provider-local time as UTC.
+
+**Expected behavior:** Store and apply an explicit guide/source timezone policy.
+At minimum, distinguish timezone-bearing and timezone-less XMLTV and expose the
+assumption in guide settings or notices.
+
+### SP-I10 - Chunked IPTV persistence is not transactionally cleaned
+
+**Severity:** Medium
+
+**Locations:** [src/persistentStorage.ts](/Users/preethishchandray.b/Github/soundroom/src/persistentStorage.ts):1
+and [src/storage.ts](/Users/preethishchandray.b/Github/soundroom/src/storage.ts):152
+
+New chunks are written before the manifest, and old chunks are removed only
+after the manifest points to the new value. A crash or write failure can leave
+orphaned chunks or old/reversed migration generations.
+
+**Expected behavior:** Chunk writes should be generation-safe and readable by
+ref only after the manifest is installed. Startup should clean chunks not
+referenced by any current manifest. Migration should not report success for
+partial multi-key writes.
+
+### SP-I11 - M3U provider directives and DRM options are lost
+
+**Severity:** Medium
+
+**Location:** [src/playlist.ts](/Users/preethishchandray.b/Github/soundroom/src/playlist.ts):145
+
+The parser preserves the stream URL but does not retain `#EXTHTTP`,
+`#EXTVLCOPT`, `#KODIPROP`, DRM keys/license metadata, HTTP referrer/user-agent,
+or alternate track data.
+
+**Expected behavior:** Add structured playback options to `Channel` and pass
+them to VLC/expo-video/cast adapters. At least preserve headers and referrer
+values for native playback, and reject or clearly report unsupported DRM rather
+than reporting a generic stream failure.
+
+### SP-I12 - Web VLC fallback does not classify protocol/CORS/mixed-content failures
+
+**Severity:** Medium
+
+**Locations:** [src/components/VlcStreamPlayer.tsx](/Users/preethishchandray.b/Github/soundroom/src/components/VlcStreamPlayer.tsx):1
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):1413
+
+The web placeholder reports that VLC is required for any selected stream. HTTPS
+HLS/DASH failures through `expo-video` can become generic status errors rather
+than protocol-specific issues.
+
+**Expected behavior:** Show separate web messages for SRT/RTMP, CORS,
+mixed-content, unsupported codec/DRM, and network timeout. Do not attempt native
+VLC or remount a web player repeatedly for a protocol it cannot support.
+
+### SP-I13 - VLC timeout callback can remount faster than stale callback cleanup
+
+**Severity:** Medium
+
+**Location:** [src/components/VlcStreamPlayer.native.tsx](/Users/preethishchandray.b/Github/soundroom/src/components/VlcStreamPlayer.native.tsx):1
+
+The native component uses a 15-second timer and a `retryKey`-based remount.
+Repeated `onError`, `onStopped`, or timeout callbacks can invoke parent fallback
+more than once for an attempt.
+
+**Expected behavior:** Each `{uri, retryKey}` attempt should have exactly one
+terminal callback. A stopped event caused by intentional pause/active/casting
+state must not become an error. Parent fallback callbacks should deduplicate
+against the current attempt.
+
+### SP-I14 - Country/language filters can remain stale after source refresh
+
+**Severity:** Low
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):381
+
+Country/language state is local and not reconciled when refreshed source
+options disappear. The channel list can become permanently empty until manual
+filter reset.
+
+**Expected behavior:** Reconcile active filter values after refresh and source
+change. If an old filter no longer exists, clear it and show a notice or keep
+it pending but label it unavailable.
+
+## Test coverage gaps
+
+The existing test suite covers parsers, storage migration, timeout basics,
+crossfade math, repeat helpers, and bounded restore. It does not include
+runtime/device or state-machine tests for:
+
+- both music slots and repeat-one after slot switch,
+- crossfade interruption by pause/seek/queue removal/unmount,
+- equalizer setup and media-element source graph reuse,
+- restore when onLoad or notification callback never arrives,
+- unavailable-track navigation and queue reconciliation,
+- simultaneous drop-folder watcher/manual/foreground scans,
+- VLC resume after tab/casting inactivity,
+- stale Expo status after VLC handoff,
+- VLC timeout followed by fallback error,
+- offline LAN stream behavior,
+- refresh race/removal races,
+- refresh of a currently selected channel,
+- persistent writes interrupted between chunks and manifest,
+- duplicate/ambiguous channel names and XMLTV timezone-less dates,
+- real native VLC protocols and Chromecast receiver fallbacks.
+
+## Updated validation note
+
+The project test suite and static checks passed during this review. The
+second-pass findings still require integration/device verification because
+native callbacks, worklets, Expo video/VLC behavior, SAF permissions, and
+audio graph behavior cannot be fully proven by unit tests alone.
 - Tests cover stateful playback and fallback paths, not only pure helper functions.
+
+## Re-review pass - 2026-12-01
+
+This pass reconciles the findings against the current worktree rather than
+assuming every earlier resolved status is still accurate.
+
+Validation at the start of this pass:
+
+- `npm test`: 42 tests passed
+- `npx tsc --noEmit`: passed
+- `npm run lint`: passed
+
+The project now has stronger parsing, chunked IPTV storage, worklet-based
+channel processing, timeout helpers, and more parser/storage tests. The
+remaining findings below are behavior issues that need state-machine or
+device/integration coverage.
+
+### RR-1 - Audio errors do not advance or stop safely
+
+**Severity:** High
+**Status:** Open
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2471
+
+`onAudioError` marks the current track unavailable and shows a notice. It does
+not pause/reset the failed slot, clear `currentTrackIdRef`, remove the failed
+entry from the queue, advance to another available track, or perform bounded
+transient retry.
+
+**Expected behavior:** Permanent source failures should update the track and
+queue and stop or start the next available track. Transient failures may retry
+once or several times. Unsupported, missing, and permission failures must remain
+distinct. Completion counts must not increase for a track that never reached EOF.
+
+### RR-2 - Crossfade cancellation does not stop/mute the inactive slot
+
+**Severity:** High
+**Status:** Open
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2150
+
+The `!status.playing` branch clears crossfade state and restores volume on
+`audioRef.current`, but it does not explicitly identify, pause, and zero-volume
+the incoming slot. The same cancellation is repeated in only partial form across
+pause, manual track change, queue removal, and track end.
+
+**Expected behavior:** Every crossfade cancellation must stop the interval,
+pause and mute the incoming slot, restore the active slot, clear incoming refs,
+clear `incomingTrack`, and prevent a later status callback from restarting the
+incoming slot.
+
+### RR-3 - Format strings for durations over one hour are wrong
+
+**Severity:** Low
+**Status:** Open
+
+**Location:** [src/musicUtils.ts](/Users/preethishchandray.b/Github/soundroom/src/musicUtils.ts):178
+
+`formatTime(3661)` produces `61:01` instead of `1:01:01`.
+
+**Expected behavior:** Use `M:SS` below one hour and `H:MM:SS` at one hour or
+above. Negative/non-finite values remain `0:00`.
+
+### RR-4 - Playback session restore lacks a strict format/version contract
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):1773
+
+The restore effect validates queue array IDs and a finite position, but it does
+not require `currentTrackId` to be in the queue or include a session schema
+version. It can leave `restoredPositionRef` pending if `onAudioLoad` never fires.
+
+**Expected behavior:** Persist a version and validate unique playable queue
+IDs, current-track membership, and position against loaded duration. Consume
+restored position only after matching load confirmation or a bounded timeout.
+
+### RR-5 - Notification stop/dismiss is not terminal or distinct
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):2610
+
+Stop pauses and sets local state, but does not hide the notification, flush
+listening seconds, cancel crossfade, or reset the incoming slot. Dismiss uses
+the same stop behavior.
+
+**Expected behavior:** Separate pause, stop, and dismiss callbacks. Stop should
+hide controls and clear terminal playback state; pause should retain position;
+dismiss should have a documented playback-policy outcome.
+
+### RR-6 - Drop-folder scans can overlap
+
+**Severity:** High
+**Status:** Open
+
+**Location:** [App.tsx](/Users/preethishchandray.b/Github/soundroom/App.tsx):3302
+
+Watcher, polling, app foreground, and manual scan triggers all use
+`isScanningDropFolder` as an asynchronous gate. State can lag behind events,
+allowing overlapping scans that write the same library and metadata state.
+
+**Expected behavior:** Add a synchronous ref lock, coalesce or queue repeated
+scan requests, and make cancellation stop traversal and pending batch work.
+
+### RR-7 - VLC state is still paused after inactivity/casting
+
+**Severity:** Critical
+**Status:** Open
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):508
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):1423
+
+VLC is passed `paused={!active || !vlcIsPlaying || isCasting}`. The paused prop
+triggers `onPaused`, which sets `vlcIsPlaying(false)`. The selection effect
+returns without restoring `vlcIsPlaying(true)` when the screen or casting state
+becomes active again.
+
+**Expected behavior:** Maintain separate desired playback and transport-paused
+states. Resuming active mode should restore the desired state; explicit user
+pause should remain paused.
+
+### RR-8 - Native and VLC retry state can race
+
+**Severity:** High
+**Status:** Open
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):611
+
+One set of native-loading, retry, stream-index, and quality-index refs is shared
+with VLC handoff. A stale Expo status event can arrive after the VLC branch
+starts and schedule or replace native stream state.
+
+**Expected behavior:** Attach a candidate/generation ID to every attempt. Ignore
+callbacks from superseded candidates and atomically reset timers and counters
+when the selected channel or fallback candidate changes.
+
+### RR-9 - Manual retry and VLC fallback disagree on candidates
+
+**Severity:** Medium
+**Status:** Open
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):786
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):827
+
+VLC manual retry increments the remount key but can retain a fallback URL.
+VLC error fallback derives the next index using `candidates.indexOf(currentUrl)`,
+which is unsafe for stale or duplicate URLs.
+
+**Expected behavior:** Define retry-current versus retry-primary, and track a
+monotonic candidate index instead of using `indexOf`.
+
+### RR-10 - LAN IPTV is treated as offline when internet is unreachable
+
+**Severity:** High
+**Status:** Open
+
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):296
+and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):611
+
+`isOffline` combines network connectivity and public internet reachability.
+This can prevent LAN stream retries and show an internet-offline message despite
+the device being connected to a private network.
+
+**Expected behavior:** Use `isConnected === false` for complete disconnection.
+Classify public internet reachability separately and keep private LAN candidates
+retryable.
+
+### RR-11 - IPTV refresh is not generation-safe
+
+**Severity:** High
+**Status:** Open
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):870
+
+Overlapping refreshes can complete out of order and publish stale loaded sources
+after a newer refresh or source removal. The selected channel is reconciled at
+startup but not after every refresh.
+
+**Expected behavior:** Serialize refresh or add generation IDs. Ignore obsolete
+completions and reconcile selected-channel settings after refreshed channel IDs
+change.
+
+### RR-12 - Stale country/language filters are not reconciled
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/soundroom/IPTVScreen.tsx):392
+
+Country/language filter values are cleared on source change but not when refresh
+removes their options. The UI can remain empty until the user resets filters.
+
+**Expected behavior:** Reconcile active filters after refresh and source change,
+clearing or labeling unavailable values and notifying the user.
+
+### RR-13 - Chunked IPTV persistence has partial-write/crash windows
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [src/persistentStorage.ts](/Users/preethishchandray.b/Github/soundroom/src/persistentStorage.ts):69
+
+Chunks are written before the manifest, and old chunks are removed after the
+manifest update. Crashes or partial failures can leave orphan chunks or a
+manifest pointing to incomplete data.
+
+**Expected behavior:** Use manifest installation as a commit point, clean
+unreferenced generations on startup, and report partial migration failures.
+
+### RR-14 - XMLTV timezone-less dates are implicitly UTC
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [src/guide.ts](/Users/preethishchandray.b/Github/soundroom/src/guide.ts):69
+
+Timezone-less XMLTV timestamps are parsed through `Date.UTC`, silently assuming
+a timezone policy.
+
+**Expected behavior:** Store an explicit guide/source timezone policy and distinguish
+timezone-bearing values from timezone-less values.
+
+### RR-15 - M3U provider headers, DRM, and alternate streams are not represented
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [src/playlist.ts](/Users/preethishchandray.b/Github/soundroom/src/playlist.ts):145
+
+The parser does not retain provider headers, DRM keys/license URLs, HLS alternate
+media, codecs, referrer/user-agent/cookies, or master/substream metadata.
+
+**Expected behavior:** Add structured playback options to `Channel` and pass
+them to Expo, VLC, and casting adapters. Unsupported DRM should produce a
+specific capability/error message.
+
+### RR-16 - VLC callbacks are not deduplicated
+
+**Severity:** Medium
+**Status:** Open
+
+**Location:** [src/components/VlcStreamPlayer.native.tsx](/Users/preethishchandray.b/Github/soundroom/src/components/VlcStreamPlayer.native.tsx):1
+
+Error, timeout, stopped, and paused callbacks can all terminate or mutate state
+for the same `uri + retryKey`.
+
+**Expected behavior:** One terminal callback per attempt. Intentional pause,
+casting, or inactivity should not count as stream error. Repeated native callbacks
+must not advance more than one fallback candidate.
+
+### RR-17 - Repeat-one and repeat-all require native verification
+
+**Severity:** Medium
+**Status:** Partially resolved
+
+Both audio slots receive `loop={isRepeating}`, and repeat helper tests cover
+wrap behavior. There is no native integration proof that repeat-one remains
+attached after crossfade/gapless slot switching or that repeat-all ignores stale
+unavailable entries.
+
+**Expected behavior:** Repeat-one remains active after every slot switch.
+Repeat-all wraps only over available queue entries.
+
+## Re-review test gaps
+
+The passing suite does not cover:
+
+- native slot reuse and equalizer graph lifecycle,
+- crossfade interruption and inactive-slot muting,
+- SAF permission loss and restored source scans,
+- Android notification stop/dismiss callbacks,
+- concurrent drop-folder scans,
+- VLC resume after inactivity/casting,
+- stale Expo status after VLC handoff,
+- repeated VLC timeout/error callbacks,
+- refresh races and stale selected channels,
+- interrupted chunked AsyncStorage writes,
+- timezone-less XMLTV,
+- provider header/DRM M3U streams,
+- real VLC protocols and Chromecast receiver behavior.
+
+## Implementation status - 2026-12-01
+
+The fixes below are implemented in the current worktree and are covered by
+typecheck/lint/unit-test validation where applicable. Native-only behavior
+still requires real-device smoke testing.
+
+| Finding | Status | Implementation |
+|---|---|---|
+| RR-1 | Fixed in code | Permanent audio failures now remove the failed entry, pause both slots, clear crossfade/gapless state, select the next available queue item, and stop cleanly when no item remains. |
+| RR-2 | Fixed in code | Pause/status, queue removal, manual track change, and end-of-track paths now pause and mute the inactive slot and clear crossfade incoming state. |
+| RR-3 | Fixed and tested | `formatTime` now uses `M:SS` and `H:MM:SS` with hour-specific tests. |
+| RR-4 | Fixed in code | Playback sessions now carry a version, queue IDs are deduplicated, current track membership is required, and restore position is bounded and expires if load never confirms. |
+| RR-5 | Fixed in code | Notification stop now flushes listening data, cancels crossfade, pauses/mutes both slots, clears incoming state, and hides playback controls. |
+| RR-6 | Fixed in code | Folder scans now use synchronous ref locks, coalesce repeated requests, and release the lock from the shared completion path. |
+| RR-7 | Fixed in code | VLC desired playback is separated from transport paused state and restored when the IPTV screen becomes active or casting ends. |
+| RR-8 | Fixed in code | Channel/fallback transitions reset native/VLC retry state; stale Expo branches stop when VLC ownership becomes active, and VLC terminal callbacks are deduplicated. |
+| RR-9 | Fixed in code | VLC fallback playback now stores a candidate index and advances by index instead of URL `indexOf`; manual retry remains an explicit current-stream retry. |
+| RR-10 | Fixed in code | IPTV offline state now means no network connection, while internet reachability is no longer treated as proof that a LAN stream is unreachable. |
+| RR-11 | Fixed in code | IPTV refreshes have generation IDs and source add/remove operations invalidate stale refresh generations. Selected-channel and filter state are reconciled. |
+| RR-12 | Fixed in code | Country/language filters are cleared when refreshed metadata no longer contains their selected values. |
+| RR-13 | Fixed in code | Chunk writes now reject values exceeding the chunk count, and orphan chunk generations are removed when the storage implementation exposes key enumeration. |
+| RR-14 | Fixed and tested | XMLTV timezone-less timestamps use the device local timezone instead of silently using UTC. |
+| RR-15 | Fixed in code | M3U parsing now retains HTTP headers, referrer, user-agent, Kodi inputstream add-on, and DRM key/license metadata; Expo and VLC receive supported header/source options. |
+| RR-16 | Fixed in code | Native VLC terminal timeout/error transitions are deduplicated per URI and retry key. |
+| RR-17 | Partially verified | Repeat-one is attached to both audio slots and repeat-all helpers are tested; real slot-switch/native-loop behavior remains a device smoke test. |
+
+## Final validation
+
+- `npm test`: 44 tests passed
+- `npx tsc --noEmit`: passed
+- `npm run lint`: passed
+- `git diff --check`: passed
+
+## Broken-flow hotfix - 2026-12-01
+
+### IPTV playlist add - fixed
+
+**Issue:** The native IPTV processing module depended on Worklet runtime APIs
+during playlist add, serialization, and channel filtering. On installations
+where `createWorkletRuntime` or `runOnRuntimeAsync` was unavailable or rejected,
+the add action returned an `undefined is not a function` runtime error.
+
+**Fix:** Native and web playlist processing now use direct parser/filter
+implementations. No playlist add, source serialization, or channel filtering
+path depends on `react-native-worklets`.
+
+**Validation:** Tests, TypeScript, and lint pass after the change.
+
+### Music folder scan - fixed
+
+**Issue:** Folder scanning used deprecated `expo-file-system/legacy`
+directory APIs for normal directories. In Expo SDK 58, that legacy path can
+throw instead of returning directory entries, leaving the scan at its initial
+scanning state.
+
+**Fix:** Normal directories now use the SDK 58 `Directory.list()` API and yield
+entries in batches for visible progress. Android SAF folders retain a legacy
+fallback when `Directory.list()` cannot read the `content://` URI. The
+synchronous scan lock still prevents overlapping watcher/manual scans.
+
+**Validation:** Tests, TypeScript, lint, and diff checks pass after the change.

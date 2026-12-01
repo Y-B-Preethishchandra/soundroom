@@ -180,9 +180,15 @@ export function isPickerCancelled(error: unknown): boolean {
 
 export function formatTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
-  const minutes = Math.floor(seconds / 60);
-  const remainder = Math.floor(seconds % 60).toString().padStart(2, '0');
-  return `${minutes}:${remainder}`;
+  const wholeSeconds = Math.floor(seconds);
+  const hours = Math.floor(wholeSeconds / 3600);
+  const minutes = Math.floor((wholeSeconds % 3600) / 60);
+  const remainder = (wholeSeconds % 60).toString().padStart(2, '0');
+  if (hours > 0) {
+    return `${hours}:${minutes.toString().padStart(2, '0')}:${remainder}`;
+  }
+  const minutesOnly = Math.floor(wholeSeconds / 60);
+  return `${minutesOnly}:${remainder}`;
 }
 
 export function compareMetadataValues(first: string, second: string): number {

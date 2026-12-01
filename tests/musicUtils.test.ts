@@ -19,6 +19,8 @@ test('formats playback time safely', () => {
   assert.equal(formatTime(-1), '0:00');
   assert.equal(formatTime(Number.NaN), '0:00');
   assert.equal(formatTime(65), '1:05');
+  assert.equal(formatTime(3661), '1:01:01');
+  assert.equal(formatTime(36000), '10:00:00');
 });
 
 test('prefers custom artwork over embedded artwork', () => {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  deriveChannelView,
   filterAndSortChannels,
   fuzzyChannelNameMatch,
   getChannelMetadataOptions,
@@ -150,6 +151,32 @@ test("IPTV channel filters match metadata and sort names both ways", () => {
   );
 });
 
+test("channel view derives filters and metadata for the active playlist", () => {
+  const channels = [
+    ...parseM3u(
+      '#EXTINF:-1 tvg-country="US",Zulu News\nhttps://example.com/zulu.m3u8',
+      "source-1",
+    ),
+    ...parseM3u(
+      '#EXTINF:-1 tvg-country="CA",Alpha News\nhttps://example.com/alpha.m3u8',
+      "source-2",
+    ),
+  ];
+
+  const view = deriveChannelView(channels, "source-1", {
+    query: "",
+    country: null,
+    language: null,
+    sortOrder: "asc",
+  });
+
+  assert.deepEqual(view.countryOptions, ["US"]);
+  assert.deepEqual(view.languageOptions, []);
+  assert.deepEqual(view.visibleChannels.map((channel) => channel.name), [
+    "Zulu News",
+  ]);
+});
+
 test("XMLTV guide matching normalizes names and IDs", () => {
   const guide = parseXmltv(
     '<tv><channel id="news-hd"><display-name>Éxample News | HD</display-name></channel></tv>',
@@ -216,6 +243,23 @@ test("M3U parser preserves EXTINF across provider directives", () => {
   assert.equal(channel.url, "https://example.com/live.m3u8");
 });
 
+test("M3U parser retains provider playback options", () => {
+  const [channel] = parseM3u(
+    '#EXTM3U\n#EXTINF:-1,Protected Channel\n#EXTHTTP:{"Authorization":"Bearer test","Referer":"https://example.com"}\n#EXTVLCOPT:http-user-agent=ExampleAgent\n#KODIPROP:license_key=https://example.com/license\nhttps://example.com/live.m3u8',
+    "source-1",
+  );
+  assert.deepEqual(channel.playbackOptions, {
+    headers: {
+      Authorization: "Bearer test",
+      Referer: "https://example.com",
+    },
+    userAgent: "ExampleAgent",
+    drm: {
+      licenseUri: "https://example.com/license",
+    },
+  });
+});
+
 test("M3U chunk splitting falls back for playlists without EXTINF", () => {
   assert.deepEqual(splitM3uIntoChunks("#EXTM3U\nhttps://example.com/live.m3u8\n"), []);
 });
@@ -227,4 +271,14 @@ test("XMLTV guide accepts colonized timezone offsets", () => {
   );
   assert.equal(guide.programmes.length, 1);
   assert.equal(guide.programmes[0].title, "Evening News");
+});
+
+test("XMLTV guide parses timezone-less dates using the device local timezone", () => {
+  const guide = parseXmltv(
+    '<tv><channel id="news"><display-name>News</display-name></channel><programme channel="news" start="20261201160000" stop="20261201170000"><title>Local News</title></programme></tv>',
+    "guide-1",
+  );
+  assert.equal(guide.programmes.length, 1);
+  const expected = new Date(2026, 11, 1, 16, 0, 0).getTime();
+  assert.equal(guide.programmes[0].start, expected);
 });

@@ -1,4 +1,14 @@
-import { parseM3uWithDiagnostics, type ParsedM3u } from "./playlist";
+import {
+  deriveChannelView,
+  type ChannelView,
+  type ChannelViewFilters,
+} from "./channelFilters";
+import {
+  type Channel,
+  parseM3uWithDiagnostics,
+  type ParsedM3u,
+  type PlaylistSource,
+} from "./playlist";
 
 export async function parseM3uParallel(
   contents: string,
@@ -6,4 +16,18 @@ export async function parseM3uParallel(
   baseUrl?: string,
 ): Promise<ParsedM3u> {
   return parseM3uWithDiagnostics(contents, sourceId, baseUrl);
+}
+
+export async function processChannelView(
+  channels: Channel[],
+  activeSourceId: string,
+  filters: ChannelViewFilters,
+): Promise<ChannelView> {
+  return deriveChannelView(channels, activeSourceId, filters);
+}
+
+export async function serializePlaylistSources(
+  sources: PlaylistSource[],
+): Promise<string> {
+  return JSON.stringify(sources);
 }
