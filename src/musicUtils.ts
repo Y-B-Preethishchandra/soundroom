@@ -1,5 +1,6 @@
 import type {
   BrowseMode,
+  CollectionMode,
   ImportAudioAsset,
   LibraryGroup,
   Playlist,
@@ -229,4 +230,52 @@ export function groupSortValue(
   };
   const field = fieldBySortMode[sortMode];
   return (field && group.metadata[field]) || group.title;
+}
+
+export function groupDetails(
+  track: Track,
+  mode: CollectionMode,
+): { id: string; title: string; subtitle: string } | null {
+  const aiCategory =
+    mode === 'genres'
+      ? 'genre'
+      : mode === 'moods'
+        ? 'mood'
+        : mode === 'themes'
+          ? 'theme'
+          : null;
+  const aiTag =
+    aiCategory &&
+    track.aiTags
+      ?.filter((tag) => tag.category === aiCategory)
+      .sort((first, second) => second.score - first.score)[0];
+  if ((mode === 'moods' || mode === 'themes') && !aiTag) return null;
+
+  const title = (() => {
+    switch (mode) {
+      case 'albums':
+        return track.album?.trim() || 'Unknown album';
+      case 'artists':
+        return track.artist.trim() || 'Unknown artist';
+      case 'composers':
+        return track.composer?.trim() || 'Unknown composer';
+      case 'genres':
+        return aiTag?.label || track.genre?.trim() || 'Unknown genre';
+      case 'moods':
+      case 'themes':
+        return aiTag?.label ?? '';
+    }
+  })();
+  const albumArtist =
+    track.albumArtist?.trim() || track.artist.trim() || 'Unknown artist';
+  const identity =
+    mode === 'albums'
+      ? [mode, title.toLocaleLowerCase(), albumArtist.toLocaleLowerCase()]
+      : [mode, title.toLocaleLowerCase()];
+
+  return {
+    id: JSON.stringify(identity),
+    title,
+    subtitle: mode === 'albums' ? albumArtist : '',
+  };
 }

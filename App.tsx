@@ -1,18 +1,14 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import { BlurTargetView } from 'expo-blur';
-import { Directory, File, FileMode, Paths, type FileHandle } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 import { StatusBar } from 'expo-status-bar';
-import { Reader } from 'jsmediatags/dist/jsmediatags.min.js';
-import BlobFileReader from 'jsmediatags/build2/BlobFileReader';
-import MediaFileReader from 'jsmediatags/build2/MediaFileReader';
 import Slider from '@react-native-community/slider';
 import {
   Audio,
   AudioManager,
   AudioContext,
   PlaybackNotificationManager,
-  useAudioTagContext,
   type AudioTagHandle,
   type BiquadFilterNode,
   type MediaElementAudioSourceNode,
@@ -34,11 +30,9 @@ import {
   Animated,
   BackHandler,
   FlatList,
-  Image,
   Keyboard,
   LayoutAnimation,
   Modal,
-  PanResponder,
   ScrollView,
   StyleSheet,
   Text,
@@ -90,7 +84,6 @@ import {
   type Playlist,
   type SortMode,
   type Track,
-  type TrackMetadata,
 } from './src/musicTypes';
 import {
   compareMetadataValues,
@@ -98,6 +91,7 @@ import {
   errorMessage,
   formatTime,
   getTrackArtworkUri,
+  groupDetails,
   groupSortValue,
   isAudioAsset,
   isAudioFileName,
@@ -110,6 +104,31 @@ import {
   trackSortValue,
 } from './src/musicUtils';
 import {
+  DockIcon,
+  type DockIconName,
+} from './src/components/DockIcon';
+import {
+  Artwork,
+  AudioStatusBridge,
+  ProgressBar,
+  QueueDragHandle,
+} from './src/components/PlaybackPrimitives';
+import { QueueSheet } from './src/components/QueueSheet';
+import { NowPlayingSheet } from './src/components/NowPlayingSheet';
+import {
+  SleepTimerSheet,
+  TrackDetailsSheet,
+  TrackOptionsSheet,
+} from './src/components/TrackSheets';
+import { LibraryHeader } from './src/components/LibraryHeader';
+import { AudioHost } from './src/components/AudioHost';
+import { BottomDock } from './src/components/BottomDock';
+import {
+  fallbackTrackMetadata,
+  readTrackMetadata,
+  TRACK_METADATA_VERSION,
+} from './src/audioMetadata';
+import {
   isWebTrackUri,
   loadWebAudio,
   loadWebArtwork,
@@ -119,7 +138,6 @@ import {
   reconcileWebAudioLibrary,
   getWebStorageEstimate,
   saveWebAudio,
-  saveWebArtwork,
   saveWebCustomArtwork,
   webTrackUri,
   webArtworkUri,
@@ -139,11 +157,8 @@ const PLAYBACK_SPEED_KEY = 'soundroom.playback-speed.v1';
 const AUDIO_ROUTE_KEY = 'soundroom.audio-route.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
-const TRACK_METADATA_VERSION = 5;
 const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
-const MAX_ARTWORK_BYTES = 12 * 1024 * 1024;
-const ART_COLORS = ['#D6F36A', '#E39C76', '#A99AE8', '#7FC9B9', '#D98CA1'];
 const PLAYER_THEMES = {
   lime: '#D6F36A',
   violet: '#A99AE8',
@@ -154,73 +169,6 @@ const DEFAULT_EQUALIZER: EqualizerSettings = {
   enabled: true,
   bands: [0, 0, 0, 0, 0],
 };
-
-type MetadataBlobReader = new (blob: Blob) => unknown;
-
-type MetadataReaderCallbacks = {
-  onSuccess: () => void;
-  onError?: (error: unknown) => void;
-};
-
-type ParsedAudioTags = {
-  type?: string;
-  version?: string;
-  tags: Record<string, unknown>;
-};
-
-type AudioArtwork = {
-  data: number[];
-  format: string;
-};
-
-const MAX_METADATA_RANGE_BYTES = 16 * 1024 * 1024;
-const TAG_FIELDS: { label: string; aliases: string[] }[] = [
-  { label: 'Title', aliases: ['title', 'TIT2', 'TT2', '©nam'] },
-  { label: 'Artist', aliases: ['artist', 'TPE1', 'TP1', '©ART'] },
-  { label: 'Album', aliases: ['album', 'TALB', 'TAL', '©alb'] },
-  { label: 'Album artist', aliases: ['album artist', 'TPE2', 'TP2', 'aART'] },
-  { label: 'Composer', aliases: ['composer', 'TCOM', 'TCM', '©wrt', 'soco'] },
-  { label: 'Genre', aliases: ['genre', 'TCON', 'TCO', '©gen'] },
-  { label: 'Date', aliases: ['date', 'year', 'TDRC', 'TYER', 'TYE', 'TDRL', '©day'] },
-  { label: 'Track', aliases: ['track', 'TRCK', 'TRK', 'trkn'] },
-  { label: 'Disc', aliases: ['disc', 'disk', 'TPOS', 'TPA'] },
-  { label: 'BPM', aliases: ['bpm', 'TBPM', 'TBP', 'tmpo'] },
-  { label: 'Comment', aliases: ['comment', 'COMM', 'COM', '©cmt'] },
-  { label: 'Lyrics', aliases: ['lyrics', 'USLT', 'ULT', '©lyr'] },
-  { label: 'Subtitle', aliases: ['subtitle', 'TIT3', 'TT3'] },
-  { label: 'Publisher', aliases: ['publisher', 'TPUB', 'TPB'] },
-  { label: 'Copyright', aliases: ['copyright', 'TCOP', 'TCR', 'cprt'] },
-  { label: 'Encoded by', aliases: ['encoded by', 'TENC', 'TEN', '©enc'] },
-  { label: 'Encoding tool', aliases: ['©too'] },
-  { label: 'Conductor', aliases: ['conductor', 'TPE3', 'TP3'] },
-  { label: 'Remixer', aliases: ['remixer', 'TPE4', 'TP4'] },
-  { label: 'Lyricist', aliases: ['lyricist', 'TEXT', 'TXT', 'TOLY', 'TOL'] },
-  { label: 'Language', aliases: ['language', 'TLAN', 'TLA'] },
-  { label: 'ISRC', aliases: ['isrc', 'TSRC', 'TRC'] },
-  { label: 'Grouping', aliases: ['grouping', 'TIT1', 'TT1', '©grp'] },
-  { label: 'Mood', aliases: ['mood', 'TMOO'] },
-  { label: 'Initial key', aliases: ['initial key', 'TKEY', 'TKE'] },
-  { label: 'Original artist', aliases: ['original artist', 'TOPE', 'TOA'] },
-  { label: 'Original album', aliases: ['original album', 'TOAL', 'TOT'] },
-  { label: 'Original release date', aliases: ['TORY', 'TOR'] },
-  { label: 'Media type', aliases: ['media type', 'TMED', 'TMT', 'stik'] },
-  { label: 'File type', aliases: ['file type', 'TFLT', 'TFT'] },
-  { label: 'Album sort title', aliases: ['TSOA', 'TSA', 'soaa'] },
-  { label: 'Artist sort name', aliases: ['TSOP', 'TSO2', 'TSO', 'soar'] },
-  { label: 'Title sort name', aliases: ['TSOT', 'TST', 'sonm'] },
-  { label: 'Recording dates', aliases: ['TRDA', 'TRD'] },
-  { label: 'Recording time', aliases: ['TIME', 'TIM'] },
-  { label: 'Recording location', aliases: ['TXXX:LOCATION'] },
-  { label: 'Website', aliases: ['WOAR', 'WAR', 'WAF', 'WAS', 'WORS'] },
-  { label: 'Publisher website', aliases: ['WPUB', 'WPB'] },
-  { label: 'Copyright website', aliases: ['WCOP', 'WCP'] },
-];
-const TAG_ALIAS_LABELS = new Map(
-  TAG_FIELDS.flatMap(({ label, aliases }) =>
-    aliases.map((alias) => [alias.toLowerCase(), label] as const),
-  ),
-);
-const metadataReaders = new WeakMap<Blob, ExpoFileReader>();
 
 function pickWebAudioFolder(): Promise<ImportAudioAsset[] | null> {
   return new Promise((resolve, reject) => {
@@ -262,110 +210,6 @@ function pickWebAudioFolder(): Promise<ImportAudioAsset[] | null> {
   });
 }
 
-class ExpoFileReader extends MediaFileReader {
-  private file: File | Blob;
-  private handle: FileHandle | null = null;
-  private readQueue: Promise<void> = Promise.resolve();
-  private chunks: { offset: number; bytes: Uint8Array }[] = [];
-
-  constructor(file: unknown) {
-    super(file);
-    if (!(file instanceof Blob)) {
-      throw new Error('The audio file is not available for metadata reading.');
-    }
-    this.file = file;
-    metadataReaders.set(file, this);
-  }
-
-  close() {
-    this.handle?.close();
-    this.handle = null;
-    this.chunks = [];
-  }
-
-  _init(callbacks: MetadataReaderCallbacks) {
-    if (!(this.file instanceof File)) {
-      this._size = this.file.size;
-      callbacks.onSuccess();
-      return;
-    }
-
-    try {
-      this.handle = this.file.open(FileMode.ReadOnly);
-      this._size = this.handle.size ?? this.file.size;
-      callbacks.onSuccess();
-    } catch (error) {
-      callbacks.onError?.(error);
-    }
-  }
-
-  loadRange(range: [number, number], callbacks: MetadataReaderCallbacks) {
-    void (async () => {
-      try {
-        const [start, end] = range;
-        const length = end - start + 1;
-        if (
-          !Number.isInteger(start) ||
-          !Number.isInteger(end) ||
-          start < 0 ||
-          length <= 0 ||
-          length > MAX_METADATA_RANGE_BYTES
-        ) {
-          throw new RangeError('The audio metadata block is too large or invalid.');
-        }
-
-        let bytes: Uint8Array;
-        if (this.file instanceof File) {
-          const handle = this.handle;
-          if (!handle) throw new Error('The audio file handle is closed.');
-          const read = this.readQueue.then(async () => {
-            if (this.handle !== handle) {
-              throw new Error('The audio file handle is closed.');
-            }
-            handle.offset = start;
-            return handle.readBytes(length);
-          });
-          this.readQueue = read.then(
-            () => undefined,
-            () => undefined,
-          );
-          bytes = await read;
-        } else {
-          bytes = new Uint8Array(await this.file.slice(start, end + 1).arrayBuffer());
-        }
-        if (bytes.length !== length) {
-          throw new Error('The audio file ended before its metadata could be read.');
-        }
-        this.chunks.push({ offset: start, bytes });
-        callbacks.onSuccess();
-      } catch (error) {
-        callbacks.onError?.(error);
-      }
-    })();
-  }
-
-  getByteAt(offset: number) {
-    const chunk = this.chunks.find(
-      (item) => offset >= item.offset && offset < item.offset + item.bytes.length,
-    );
-    if (!chunk) throw new RangeError(`Audio metadata byte ${offset} was not loaded.`);
-    return chunk.bytes[offset - chunk.offset];
-  }
-}
-
-type DockIconName =
-  | 'songs'
-  | 'albums'
-  | 'artists'
-  | 'composers'
-  | 'genres'
-  | 'playlists'
-  | 'files'
-  | 'folder'
-  | 'settings'
-  | 'play'
-  | 'pause';
-
 const BROWSE_MODES: { id: BrowseMode; label: string; icon: DockIconName }[] = [
   { id: 'songs', label: 'Songs', icon: 'songs' },
   { id: 'recent', label: 'Recent', icon: 'genres' },
@@ -380,353 +224,6 @@ const BROWSE_MODES: { id: BrowseMode; label: string; icon: DockIconName }[] = [
 ];
 const BROWSE_MENU_MODES = BROWSE_MODES.filter((mode) => mode.id !== 'playlists');
 
-function DockIcon({ name, color }: { name: DockIconName; color: string }) {
-  const strokeStyle = { borderColor: color };
-  const fillStyle = { backgroundColor: color };
-
-  switch (name) {
-    case 'songs':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.noteStem, dockIconStyles.noteStemBack, fillStyle]} />
-          <View style={[dockIconStyles.noteStem, dockIconStyles.noteStemFront, fillStyle]} />
-          <View style={[dockIconStyles.noteBeam, fillStyle]} />
-          <View style={[dockIconStyles.noteHead, dockIconStyles.noteHeadBack, fillStyle]} />
-          <View style={[dockIconStyles.noteHead, dockIconStyles.noteHeadFront, fillStyle]} />
-        </View>
-      );
-    case 'albums':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.albumBack, strokeStyle]} />
-          <View style={[dockIconStyles.albumCover, strokeStyle]}>
-            <View style={[dockIconStyles.albumDisc, strokeStyle]}>
-              <View style={[dockIconStyles.albumCenter, fillStyle]} />
-            </View>
-          </View>
-        </View>
-      );
-    case 'artists':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.artistHead, fillStyle]} />
-          <View style={[dockIconStyles.artistBody, fillStyle]} />
-        </View>
-      );
-    case 'composers':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.composerPage, strokeStyle]}>
-            <View style={[dockIconStyles.composerLine, fillStyle]} />
-            <View style={[dockIconStyles.composerLine, dockIconStyles.composerLineShort, fillStyle]} />
-          </View>
-          <View style={[dockIconStyles.composerPencil, fillStyle]} />
-        </View>
-      );
-    case 'genres':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.genreTag, strokeStyle]}>
-            <View style={[dockIconStyles.genreHole, fillStyle]} />
-          </View>
-        </View>
-      );
-    case 'playlists':
-      return (
-        <View style={dockIconStyles.icon}>
-          {[0, 1, 2].map((row) => (
-            <View key={row} style={dockIconStyles.playlistRow}>
-              <View style={[dockIconStyles.playlistBullet, fillStyle]} />
-              <View
-                style={[
-                  dockIconStyles.playlistLine,
-                  row === 1 && dockIconStyles.playlistLineShort,
-                  fillStyle,
-                ]}
-              />
-            </View>
-          ))}
-        </View>
-      );
-    case 'files':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.filePage, strokeStyle]}>
-            <View style={[dockIconStyles.fileFold, strokeStyle]} />
-            <View style={[dockIconStyles.fileLine, fillStyle]} />
-          </View>
-          <View style={[dockIconStyles.filePlusHorizontal, fillStyle]} />
-          <View style={[dockIconStyles.filePlusVertical, fillStyle]} />
-        </View>
-      );
-    case 'folder':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.folderTab, strokeStyle]} />
-          <View style={[dockIconStyles.folderBody, strokeStyle]} />
-        </View>
-      );
-    case 'settings':
-      return <Text style={{ color, fontSize: 19, lineHeight: 21 }}>⚙</Text>;
-    case 'play':
-      return (
-        <View style={dockIconStyles.icon}>
-          <View style={[dockIconStyles.playTriangle, { borderLeftColor: color }]} />
-        </View>
-      );
-    case 'pause':
-      return (
-        <View style={[dockIconStyles.icon, dockIconStyles.pauseIcon]}>
-          <View style={[dockIconStyles.pauseBar, fillStyle]} />
-          <View style={[dockIconStyles.pauseBar, fillStyle]} />
-        </View>
-      );
-  }
-}
-
-const dockIconStyles = StyleSheet.create({
-  icon: {
-    width: 18,
-    height: 18,
-    position: 'relative',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  noteStem: {
-    position: 'absolute',
-    width: 1.5,
-    borderRadius: 1,
-  },
-  noteStemBack: {
-    height: 8,
-    left: 7,
-    top: 3,
-  },
-  noteStemFront: {
-    height: 10,
-    right: 3,
-    top: 1,
-  },
-  noteBeam: {
-    position: 'absolute',
-    height: 1.5,
-    width: 8,
-    right: 3,
-    top: 1,
-    transform: [{ rotate: '-12deg' }],
-  },
-  noteHead: {
-    position: 'absolute',
-    width: 6,
-    height: 4,
-    borderRadius: 4,
-    bottom: 3,
-    transform: [{ rotate: '-22deg' }],
-  },
-  noteHeadBack: {
-    left: 2,
-  },
-  noteHeadFront: {
-    left: 8,
-  },
-  albumBack: {
-    position: 'absolute',
-    width: 11,
-    height: 12,
-    left: 2,
-    top: 2,
-    borderWidth: 1.3,
-    borderRadius: 2,
-  },
-  albumCover: {
-    width: 12,
-    height: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1.3,
-    borderRadius: 2,
-    backgroundColor: 'transparent',
-  },
-  albumDisc: {
-    width: 7,
-    height: 7,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderWidth: 1,
-    borderRadius: 4,
-  },
-  albumCenter: {
-    width: 2,
-    height: 2,
-    borderRadius: 1,
-  },
-  artistHead: {
-    position: 'absolute',
-    top: 1,
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  artistBody: {
-    position: 'absolute',
-    bottom: 1,
-    width: 14,
-    height: 8,
-    borderTopLeftRadius: 8,
-    borderTopRightRadius: 8,
-    borderBottomLeftRadius: 3,
-    borderBottomRightRadius: 3,
-  },
-  composerPage: {
-    position: 'absolute',
-    left: 2,
-    top: 1,
-    width: 11,
-    height: 15,
-    borderWidth: 1.3,
-    borderRadius: 2,
-    paddingTop: 5,
-    paddingHorizontal: 2,
-    gap: 2,
-    backgroundColor: 'transparent',
-  },
-  composerLine: {
-    height: 1,
-    width: 5,
-    borderRadius: 1,
-  },
-  composerLineShort: {
-    width: 4,
-  },
-  composerPencil: {
-    position: 'absolute',
-    right: 2,
-    bottom: 2,
-    width: 2.5,
-    height: 9,
-    borderRadius: 1,
-    transform: [{ rotate: '38deg' }],
-  },
-  genreTag: {
-    width: 13,
-    height: 9,
-    alignItems: 'flex-start',
-    justifyContent: 'center',
-    borderWidth: 1.4,
-    borderRadius: 2,
-    transform: [{ rotate: '-35deg' }],
-  },
-  genreHole: {
-    width: 2.5,
-    height: 2.5,
-    borderRadius: 2,
-    marginLeft: 2,
-  },
-  playlistRow: {
-    height: 4,
-    width: 15,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  playlistBullet: {
-    width: 2,
-    height: 2,
-    borderRadius: 1,
-  },
-  playlistLine: {
-    height: 1.4,
-    width: 10,
-    borderRadius: 1,
-  },
-  playlistLineShort: {
-    width: 7,
-  },
-  filePage: {
-    position: 'absolute',
-    left: 3,
-    top: 1,
-    width: 11,
-    height: 15,
-    borderWidth: 1.3,
-    borderRadius: 2,
-    backgroundColor: 'transparent',
-  },
-  fileFold: {
-    position: 'absolute',
-    right: -1,
-    top: -1,
-    width: 4,
-    height: 4,
-    borderLeftWidth: 1.2,
-    borderBottomWidth: 1.2,
-  },
-  fileLine: {
-    position: 'absolute',
-    left: 2,
-    top: 7,
-    width: 5,
-    height: 1,
-    borderRadius: 1,
-  },
-  filePlusHorizontal: {
-    position: 'absolute',
-    right: 0,
-    bottom: 2,
-    width: 7,
-    height: 1.5,
-    borderRadius: 1,
-  },
-  filePlusVertical: {
-    position: 'absolute',
-    right: 2.75,
-    bottom: -0.75,
-    width: 1.5,
-    height: 7,
-    borderRadius: 1,
-  },
-  folderTab: {
-    position: 'absolute',
-    left: 2,
-    top: 3,
-    width: 8,
-    height: 4,
-    borderWidth: 1.3,
-    borderBottomWidth: 0,
-    borderTopLeftRadius: 2,
-    borderTopRightRadius: 2,
-  },
-  folderBody: {
-    position: 'absolute',
-    left: 1,
-    top: 6,
-    width: 16,
-    height: 10,
-    borderWidth: 1.3,
-    borderRadius: 2,
-    backgroundColor: 'transparent',
-  },
-  playTriangle: {
-    width: 0,
-    height: 0,
-    marginLeft: 2,
-    borderTopWidth: 6,
-    borderBottomWidth: 6,
-    borderLeftWidth: 9,
-    borderTopColor: 'transparent',
-    borderBottomColor: 'transparent',
-  },
-  pauseIcon: {
-    flexDirection: 'row',
-    gap: 3,
-  },
-  pauseBar: {
-    width: 2.5,
-    height: 10,
-    borderRadius: 1,
-  },
-});
-
 const SORT_OPTIONS: { id: SortMode; label: string }[] = [
   { id: 'name', label: 'Name' },
   { id: 'artist', label: 'Artist' },
@@ -740,442 +237,6 @@ const SORT_OPTIONS: { id: SortMode; label: string }[] = [
   { id: 'bpm', label: 'BPM' },
   { id: 'dateAdded', label: 'Date added' },
 ];
-async function readTrackMetadata(
-  file: Blob,
-  fallback: Pick<Track, 'title' | 'artist'>,
-  trackId: string,
-  makeWebObjectUrl: (blob: Blob) => string,
-  cleanupFiles?: File[],
-): Promise<TrackMetadata> {
-  const parsed = await readAudioTags(file);
-  const { tags } = parsed;
-  const picture =
-    typeof tags.picture === 'object' && tags.picture !== null
-      ? tags.picture as Partial<AudioArtwork>
-      : undefined;
-  const tagText = (value: unknown): string | undefined => {
-    if (typeof value === 'string') return value.trim() || undefined;
-    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
-    if (Array.isArray(value)) {
-      if (value.every((item) => typeof item === 'number')) return undefined;
-      return value.map(tagText).filter((entry): entry is string => Boolean(entry)).join('; ');
-    }
-    if (typeof value === 'object' && value !== null) {
-      if ('data' in value) return tagText(value.data);
-      const record = value as Record<string, unknown>;
-      const position = record.track ?? record.disk;
-      if (typeof position === 'number') {
-        const total = typeof record.total === 'number' ? ` of ${record.total}` : '';
-        return `${position}${total}`;
-      }
-    }
-    return undefined;
-  };
-  const findTag = (aliases: string[]) => {
-    for (const alias of aliases) {
-      const match = Object.keys(tags).find((key) => key.toLowerCase() === alias.toLowerCase());
-      if (match) {
-        const value = tagText(tags[match]);
-        if (value) return value;
-      }
-    }
-    return undefined;
-  };
-  const metadata: Record<string, string> = {};
-  for (const { label, aliases } of TAG_FIELDS) {
-    const value = findTag(aliases);
-    if (value) metadata[label] = value;
-  }
-
-  const artist = metadata.Artist || fallback.artist;
-  const title = metadata.Title || fallback.title;
-  metadata.Title = title;
-  metadata.Artist = artist;
-  metadata['File size'] = formatFileSize(file.size);
-  if (file.type) metadata['MIME type'] = file.type;
-  if (parsed.type) metadata['Tag format'] = parsed.type;
-  if (parsed.version) metadata['Tag version'] = parsed.version;
-
-  const knownAliases = new Set(
-    TAG_FIELDS.flatMap(({ aliases }) => aliases.map((alias) => alias.toLowerCase())),
-  );
-  for (const [key, rawValue] of Object.entries(tags)) {
-    if (key.toLowerCase() === 'picture' || knownAliases.has(key.toLowerCase())) continue;
-    const value = tagText(rawValue);
-    if (!value) continue;
-
-    const tag = rawValue as { description?: unknown } | null;
-    const description =
-      typeof tag?.description === 'string' ? tag.description.trim() : undefined;
-    const normalizedKey = key.replace(/^(©|_)/, '').replace(/[_-]+/g, ' ').trim();
-    const label =
-      TAG_ALIAS_LABELS.get(key.toLowerCase()) ??
-      (description && description.length > 0
-        ? description
-        : normalizedKey || key);
-    if (!(label in metadata)) metadata[label] = value;
-  }
-
-  const artworkUri =
-    picture &&
-    Array.isArray(picture.data) &&
-    picture.data.length > 0 &&
-    picture.data.length <= MAX_ARTWORK_BYTES &&
-    picture.data.every((byte) => Number.isInteger(byte) && byte >= 0 && byte <= 255) &&
-    typeof picture.format === 'string'
-      ? await saveTrackArtwork(
-          trackId,
-          { data: picture.data, format: picture.format },
-          makeWebObjectUrl,
-          cleanupFiles,
-        )
-      : undefined;
-
-  return {
-    title,
-    artist,
-    album: metadata.Album,
-    albumArtist: metadata['Album artist'] || artist,
-    composer: metadata.Composer,
-    genre: metadata.Genre,
-    lyrics: metadata.Lyrics,
-    artworkUri,
-    metadata,
-    metadataVersion: TRACK_METADATA_VERSION,
-    metadataLoaded: true,
-  };
-}
-
-async function saveTrackArtwork(
-  trackId: string,
-  artwork: AudioArtwork,
-  makeWebObjectUrl: (blob: Blob) => string,
-  cleanupFiles?: File[],
-) {
-  const format = artwork.format.toLowerCase().trim();
-  const mimeType =
-    format === 'jpg' || format === 'jpeg' || format === 'image/jpg' || format === 'image/jpeg'
-      ? 'image/jpeg'
-      : format === 'png' || format === 'image/png'
-        ? 'image/png'
-        : format === 'gif' || format === 'image/gif'
-          ? 'image/gif'
-          : format === 'webp' || format === 'image/webp'
-            ? 'image/webp'
-            : null;
-  if (!mimeType) return undefined;
-
-  const bytes = Uint8Array.from(artwork.data);
-  if (Platform.OS === 'web') {
-    const blob = new Blob([bytes], { type: mimeType });
-    await saveWebArtwork(trackId, blob);
-    return makeWebObjectUrl(blob);
-  }
-
-  const extension = mimeType.slice('image/'.length).replace('jpeg', 'jpg');
-  const directory = new Directory(Paths.document, ARTWORK_FOLDER);
-  directory.create({ intermediates: true, idempotent: true });
-  const imageFile = new File(directory, `${trackId}.${extension}`);
-  const existedBeforeWrite = imageFile.exists;
-  if (!existedBeforeWrite) {
-    imageFile.create();
-    cleanupFiles?.push(imageFile);
-  }
-  try {
-    await imageFile.write(bytes);
-    return imageFile.uri;
-  } catch (error) {
-    if (!existedBeforeWrite && imageFile.exists) imageFile.delete();
-    if (!existedBeforeWrite && cleanupFiles) {
-      const fileIndex = cleanupFiles.indexOf(imageFile);
-      if (fileIndex >= 0) cleanupFiles.splice(fileIndex, 1);
-    }
-    throw error;
-  }
-}
-
-function formatFileSize(bytes: number) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function fallbackTrackMetadata(
-  file: Blob,
-  fallback: Pick<Track, 'title' | 'artist'>,
-): TrackMetadata {
-  const metadata: Record<string, string> = {
-    Title: fallback.title,
-    Artist: fallback.artist,
-    'File size': formatFileSize(file.size),
-  };
-  if (file.type) metadata['MIME type'] = file.type;
-  return {
-    ...fallback,
-    metadata,
-    metadataVersion: TRACK_METADATA_VERSION,
-    metadataLoaded: true,
-  };
-}
-
-function readAudioTags(file: Blob): Promise<ParsedAudioTags> {
-  return new Promise((resolve, reject) => {
-    const releaseReader = () => {
-      const reader = metadataReaders.get(file);
-      if (reader) {
-        if (reader instanceof ExpoFileReader) reader.close();
-        metadataReaders.delete(file);
-      }
-    };
-
-    try {
-      const FileReader: MetadataBlobReader =
-        Platform.OS === 'web' ? BlobFileReader : ExpoFileReader;
-      new Reader(file)
-        .setFileReader(FileReader)
-        .read({
-          onSuccess: (result) => {
-            try {
-              releaseReader();
-              resolve(result);
-            } catch (error) {
-              reject(error);
-            }
-          },
-          onError: (error) => {
-            try {
-              releaseReader();
-              reject(error);
-            } catch (releaseError) {
-              reject(releaseError);
-            }
-          },
-        });
-    } catch (error) {
-      try {
-        releaseReader();
-        reject(error);
-      } catch (releaseError) {
-        reject(releaseError);
-      }
-    }
-  });
-}
-
-function groupDetails(track: Track, mode: CollectionMode) {
-  const aiCategory =
-    mode === 'genres'
-      ? 'genre'
-      : mode === 'moods'
-        ? 'mood'
-        : mode === 'themes'
-          ? 'theme'
-          : null;
-  const aiTag =
-    aiCategory &&
-    track.aiTags
-      ?.filter((tag) => tag.category === aiCategory)
-      .sort((first, second) => second.score - first.score)[0];
-  if ((mode === 'moods' || mode === 'themes') && !aiTag) return null;
-
-  const title = (() => {
-    switch (mode) {
-      case 'albums':
-        return track.album?.trim() || 'Unknown album';
-      case 'artists':
-        return track.artist.trim() || 'Unknown artist';
-      case 'composers':
-        return track.composer?.trim() || 'Unknown composer';
-      case 'genres':
-        return aiTag?.label || track.genre?.trim() || 'Unknown genre';
-      case 'moods':
-      case 'themes':
-        return aiTag?.label ?? '';
-    }
-  })();
-  const albumArtist = track.albumArtist?.trim() || track.artist.trim() || 'Unknown artist';
-  const identity =
-    mode === 'albums'
-      ? [mode, title.toLocaleLowerCase(), albumArtist.toLocaleLowerCase()]
-      : [mode, title.toLocaleLowerCase()];
-
-  return {
-    id: JSON.stringify(identity),
-    title,
-    subtitle: mode === 'albums' ? albumArtist : '',
-  };
-}
-
-function AudioStatusBridge({
-  trackId,
-  onStatus,
-}: {
-  trackId: string;
-  onStatus: (
-    trackId: string,
-    status: { currentTime: number; duration: number; playing: boolean },
-  ) => void;
-}) {
-  const { currentTime, duration, playbackState } = useAudioTagContext();
-  const playing = playbackState === 'playing' || playbackState === 'buffering';
-
-  useEffect(() => {
-    onStatus(trackId, { currentTime, duration, playing });
-  }, [currentTime, duration, onStatus, playing, trackId]);
-
-  return null;
-}
-
-function Artwork({
-  seed,
-  size,
-  uri,
-  styles,
-}: {
-  seed: string;
-  size: number;
-  uri?: string;
-  styles: ReturnType<typeof createStyles>;
-}) {
-  const colorIndex = [...seed].reduce((sum, character) => sum + character.charCodeAt(0), 0);
-  const color = ART_COLORS[colorIndex % ART_COLORS.length];
-  const [failedUri, setFailedUri] = useState<string | null>(null);
-  const showImage = Boolean(uri && failedUri !== uri);
-
-  return (
-    <View
-      style={[
-        styles.artwork,
-        { width: size, height: size, backgroundColor: color },
-      ]}
-      accessible={false}
-    >
-      {uri && showImage ? (
-        <Image
-          accessibilityIgnoresInvertColors
-          onError={() => setFailedUri(uri)}
-          resizeMode="cover"
-          source={{ uri }}
-          style={StyleSheet.absoluteFill}
-        />
-      ) : (
-        <>
-          <View style={[styles.artworkOrb, { width: size * 0.72, height: size * 0.72 }]} />
-          <Text style={[styles.artworkNote, { fontSize: size * 0.48 }]}>♫</Text>
-        </>
-      )}
-    </View>
-  );
-}
-
-function ProgressBar({
-  currentTime,
-  duration,
-  onSeek,
-  compact = false,
-  draggable = false,
-  styles,
-}: {
-  currentTime: number;
-  duration: number;
-  onSeek: (position: number) => void;
-  compact?: boolean;
-  draggable?: boolean;
-  styles: ReturnType<typeof createStyles>;
-}) {
-  const [width, setWidth] = useState(0);
-  const progress = duration > 0 ? Math.min(currentTime / duration, 1) : 0;
-
-  return (
-    <View>
-      {draggable ? (
-        <Slider
-          accessibilityLabel="Playback position"
-          disabled={duration <= 0}
-          maximumTrackTintColor={styles.progressTrack.backgroundColor as string}
-          maximumValue={Math.max(duration, 1)}
-          minimumTrackTintColor={styles.progressFill.backgroundColor as string}
-          minimumValue={0}
-          onSlidingComplete={onSeek}
-          style={styles.seekSlider}
-          value={Math.min(currentTime, duration)}
-        />
-      ) : (
-        <Pressable
-          accessibilityRole="adjustable"
-          accessibilityLabel="Playback position"
-          onLayout={(event) => setWidth(event.nativeEvent.layout.width)}
-          onPress={(event) => {
-            if (width > 0 && duration > 0) {
-              onSeek((event.nativeEvent.locationX / width) * duration);
-            }
-          }}
-          style={[styles.progressTrack, compact && styles.progressTrackCompact]}
-        >
-          <View style={[styles.progressFill, { width: `${progress * 100}%` }]} />
-        </Pressable>
-      )}
-      {!compact && (
-        <View style={styles.timeRow}>
-          <Text style={styles.timeText}>{formatTime(currentTime)}</Text>
-          <Text style={styles.timeText}>{formatTime(duration)}</Text>
-        </View>
-      )}
-    </View>
-  );
-}
-
-function QueueDragHandle({
-  id,
-  index,
-  title,
-  onMove,
-  onDragStateChange,
-  styles,
-}: {
-  id: string;
-  index: number;
-  title: string;
-  onMove: (trackId: string, targetIndex: number) => void;
-  onDragStateChange: (trackId: string | null) => void;
-  styles: ReturnType<typeof createStyles>;
-}) {
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: () => true,
-        onPanResponderGrant: () => onDragStateChange(id),
-        onPanResponderRelease: (_, gesture) => {
-          onMove(id, Math.max(0, index + Math.round(gesture.dy / 65)));
-          onDragStateChange(null);
-        },
-        onPanResponderTerminate: () => onDragStateChange(null),
-        onPanResponderTerminationRequest: () => false,
-      }),
-    [id, index, onDragStateChange, onMove],
-  );
-
-  return (
-    <View
-      {...panResponder.panHandlers}
-      accessibilityRole="button"
-      accessibilityLabel={`Drag ${title} to reorder`}
-      accessibilityHint="Touch and hold, then drag up or down to change the queue order."
-      onAccessibilityAction={(event) => {
-        const direction = event.nativeEvent.actionName === 'decrement' ? -1 : 1;
-        onMove(id, index + direction);
-      }}
-      accessibilityActions={[
-        { name: 'decrement', label: 'Move up' },
-        { name: 'increment', label: 'Move down' },
-      ]}
-      style={styles.queueDragHandle}
-    >
-      <Text style={styles.queueDragGlyph}>⠿</Text>
-    </View>
-  );
-}
-
 function MusicPlayer() {
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
@@ -5009,286 +4070,68 @@ function MusicPlayer() {
     : availableSortOptions;
 
   const listHeader = (
-    <View>
-      <View style={styles.topBar}>
-        <View style={styles.brandLockup}>
-          <View style={styles.brandIcon}>
-            <Text style={styles.brandIconText}>♫</Text>
-          </View>
-          <Text style={styles.brandName}>WAVEDECK</Text>
-        </View>
-      </View>
-
-      <View style={styles.libraryHeading}>
-        <View>
-          {(selectedGroup || selectedPlaylist) && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Back to ${
-                browseMode === 'playlists' ? 'playlists' : activeModeLabel.toLowerCase()
-              }`}
-              onPress={() => {
-                setSelectedGroup(null);
-                setSelectedPlaylistId(null);
-              }}
-              style={styles.groupBack}
-            >
-              <Text style={styles.groupBackText}>
-                ‹ {(browseMode === 'playlists' ? 'PLAYLISTS' : activeModeLabel).toUpperCase()}
-              </Text>
-            </Pressable>
-          )}
-          <Text style={styles.eyebrow}>YOUR COLLECTION</Text>
-          <Text style={styles.sectionTitle}>
-            {selectedGroup?.title ??
-              selectedPlaylist?.name ??
-              (browseMode === 'songs' ? 'All songs' : activeModeLabel)}
-          </Text>
-        </View>
-        <View style={styles.libraryHeadingActions}>
-          {browseMode === 'playlists' && !selectedPlaylist && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ disabled: !playlistsReady }}
-              disabled={!playlistsReady}
-              onPress={() => openPlaylistEditor()}
-              style={styles.newPlaylistButton}
-            >
-              <Text style={styles.newPlaylistButtonText}>＋ NEW</Text>
-            </Pressable>
-          )}
-          {(browseMode === 'songs' || selectedPlaylist !== null) && (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Shuffle ${selectedPlaylist?.name ?? 'songs'}`}
-              accessibilityState={{ disabled: sortedTracks.length === 0 }}
-              disabled={sortedTracks.length === 0}
-              onPress={() => startShuffle(sortedTracks)}
-              style={[
-                styles.shuffleButton,
-                sortedTracks.length === 0 && styles.buttonDisabled,
-              ]}
-            >
-              <Text style={styles.shuffleButtonText}>⤨ SHUFFLE</Text>
-            </Pressable>
-          )}
-          <View style={styles.songCount}>
-            <Text style={styles.songCountNumber}>{currentCount}</Text>
-            <Text style={styles.songCountLabel}>
-              {listingPlaylists ? 'PLAYLISTS' : listingGroups ? 'GROUPS' : 'TRACKS'}
-            </Text>
-          </View>
-        </View>
-      </View>
-
-      {!fixedHistoryView &&
-        (tracks.length > 0 || (listingPlaylists && playlists.length > 0)) && (
-        <View style={styles.sortRow}>
-          <Text style={styles.sortLabel}>SORT BY</Text>
-          <ScrollView
-            contentContainerStyle={styles.sortOptions}
-            horizontal
-            style={styles.sortOptionsScroller}
-            showsHorizontalScrollIndicator={false}
-          >
-            {sortOptionsForView.map((option) => {
-              const selected = sortMode === option.id;
-              return (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Sort by ${option.label}`}
-                  accessibilityState={{ selected }}
-                  key={option.id}
-                  onPress={() => setSortMode(option.id)}
-                  hitSlop={4}
-                  style={({ pressed }) => [
-                    styles.sortChip,
-                    selected && styles.sortChipSelected,
-                    pressed && styles.sortChipPressed,
-                  ]}
-                >
-                  <Text style={[styles.sortChipText, selected && styles.sortChipTextSelected]}>
-                    {option.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={`Sort ${sortDirection}`}
-            accessibilityHint="Changes the sort order between ascending and descending."
-            onPress={() =>
-              setSortDirection((direction) =>
-                direction === 'ascending' ? 'descending' : 'ascending',
-              )
-            }
-            style={({ pressed }) => [
-              styles.sortDirectionButton,
-              pressed && styles.sortChipPressed,
-            ]}
-          >
-            <Text style={styles.sortDirectionArrow}>
-              {sortDirection === 'ascending' ? '↑' : '↓'}
-            </Text>
-            <Text style={styles.sortDirectionText}>
-              {sortDirection === 'ascending' ? 'ASC' : 'DESC'}
-            </Text>
-          </Pressable>
-        </View>
-      )}
-
-      {(tracks.length > 0 || playlists.length > 0) && (
-        <>
-          <GlassSurface light={isLightTheme} contentStyle={styles.searchBoxContent} intensity={30} style={styles.searchBox}>
-            <Text style={styles.searchIcon}>⌕</Text>
-            <TextInput
-            accessibilityLabel={listingPlaylists ? 'Search playlists' : 'Search your songs'}
-            autoCapitalize="none"
-            onChangeText={setSearch}
-            onSubmitEditing={Keyboard.dismiss}
-            placeholder={listingPlaylists ? 'Search playlists...' : 'Search songs, albums, artists...'}
-            placeholderTextColor={COLORS.muted}
-            returnKeyType="search"
-            selectionColor={COLORS.accent}
-            style={styles.searchInput}
-            value={search}
-            />
-            {search.length > 0 && (
-              <Pressable onPress={() => setSearch('')} accessibilityLabel="Clear search">
-                <Text style={styles.clearSearch}>×</Text>
-              </Pressable>
-            )}
-          </GlassSurface>
-          {!listingPlaylists && (
-            <ScrollView
-              contentContainerStyle={styles.filterChips}
-              horizontal
-              showsHorizontalScrollIndicator={false}
-            >
-              {([
-                ['all', 'All'],
-                ['lyrics', 'Lyrics'],
-                ['favorites', 'Favorites'],
-                ['unplayed', 'Unplayed'],
-                ['ai', 'AI tagged'],
-                ['unavailable', 'Unavailable'],
-              ] as const).map(([filter, label]) => (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: advancedFilter === filter }}
-                  key={filter}
-                  onPress={() => setAdvancedFilter(filter)}
-                  style={[
-                    styles.filterChip,
-                    advancedFilter === filter && styles.filterChipSelected,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.filterChipText,
-                      advancedFilter === filter && styles.filterChipTextSelected,
-                    ]}
-                  >
-                    {label}
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-          )}
-        </>
-      )}
-
-      {notice.length > 0 && (
-        <GlassSurface light={isLightTheme} contentStyle={styles.notice} intensity={28} style={styles.noticeGlass}>
-          <Pressable
-            accessibilityRole="alert"
-            accessibilityLabel={notice}
-            onPress={() => setNotice('')}
-            style={styles.noticeContent}
-          >
-            <Text style={styles.noticeText}>{notice}</Text>
-            <Text style={styles.noticeClose}>×</Text>
-          </Pressable>
-        </GlassSurface>
-      )}
-    </View>
+    <LibraryHeader
+      browseMode={browseMode}
+      selectedGroupTitle={selectedGroup?.title}
+      selectedPlaylistName={selectedPlaylist?.name}
+      activeModeLabel={activeModeLabel}
+      listingPlaylists={listingPlaylists}
+      listingGroups={listingGroups}
+      tracksExist={tracks.length > 0}
+      playlistsExist={playlists.length > 0}
+      currentCount={currentCount}
+      fixedHistoryView={fixedHistoryView}
+      sortOptions={sortOptionsForView}
+      sortMode={sortMode}
+      sortDirection={sortDirection}
+      search={search}
+      advancedFilter={advancedFilter}
+      playlistsReady={playlistsReady}
+      sortedTracksEmpty={sortedTracks.length === 0}
+      notice={notice}
+      colors={{ muted: COLORS.muted, accent: COLORS.accent }}
+      isLight={isLightTheme}
+      styles={styles}
+      onBack={() => {
+        setSelectedGroup(null);
+        setSelectedPlaylistId(null);
+      }}
+      onOpenPlaylistEditor={() => openPlaylistEditor()}
+      onShuffle={() => startShuffle(sortedTracks)}
+      onSortModeChange={setSortMode}
+      onSortDirectionChange={() =>
+        setSortDirection((direction) =>
+          direction === 'ascending' ? 'descending' : 'ascending',
+        )
+      }
+      onSearchChange={setSearch}
+      onAdvancedFilterChange={setAdvancedFilter}
+      onClearNotice={() => setNotice('')}
+    />
   );
 
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <StatusBar style={isLightTheme ? 'dark' : 'light'} />
       {currentTrack && (
-        <View pointerEvents="none" style={styles.audioHost}>
-          <Audio
-            key="audio-slot-a"
-            autoPlay={false}
-            context={audioContext ?? undefined}
-            loop={isRepeating}
-            onEnded={() => {
-              if (activeAudioSlot === 'a') onAudioEnded(currentTrack.id);
-            }}
-            onError={(error) => {
-              if (activeAudioSlot === 'a') onAudioError(currentTrack.id, error);
-            }}
-            onLoad={() => {
-              if (activeAudioSlot === 'a') {
-                onAudioLoad(currentTrack.id, 'a');
-              } else if (incomingTrack) {
-                onAudioLoad(incomingTrack.id, 'a');
-              }
-            }}
-            onPause={() => {
-              if (activeAudioSlot === 'a') onAudioPause(currentTrack.id);
-            }}
-            onPlay={() => {
-              if (activeAudioSlot === 'a') onAudioPlay(currentTrack.id);
-            }}
-            playbackRate={playbackSpeed}
-            preservesPitch
-            ref={audioRefA}
-            source={activeAudioSlot === 'a' ? currentTrack.uri : incomingTrack?.uri ?? ''}
-            preload={gaplessPlayback ? 'auto' : 'metadata'}
-          >
-            {activeAudioSlot === 'a' && (
-              <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
-            )}
-          </Audio>
-          <Audio
-            key="audio-slot-b"
-            autoPlay={false}
-            context={audioContext ?? undefined}
-            loop={false}
-            onEnded={() => {
-              if (activeAudioSlot === 'b') onAudioEnded(currentTrack.id);
-            }}
-            onError={(error) => {
-              if (activeAudioSlot === 'b') onAudioError(currentTrack.id, error);
-            }}
-            onLoad={() => {
-              if (activeAudioSlot === 'b') {
-                onAudioLoad(currentTrack.id, 'b');
-              } else if (incomingTrack) {
-                onAudioLoad(incomingTrack.id, 'b');
-              }
-            }}
-            onPause={() => {
-              if (activeAudioSlot === 'b') onAudioPause(currentTrack.id);
-            }}
-            onPlay={() => {
-              if (activeAudioSlot === 'b') onAudioPlay(currentTrack.id);
-            }}
-            playbackRate={playbackSpeed}
-            preservesPitch
-            ref={audioRefB}
-            source={activeAudioSlot === 'b' ? currentTrack.uri : incomingTrack?.uri ?? ''}
-            preload={gaplessPlayback ? 'auto' : 'metadata'}
-          >
-            {activeAudioSlot === 'b' && (
-              <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
-            )}
-          </Audio>
-        </View>
+        <AudioHost
+          track={currentTrack}
+          incomingTrack={incomingTrack}
+          activeSlot={activeAudioSlot}
+          audioContext={audioContext}
+          isRepeating={isRepeating}
+          playbackSpeed={playbackSpeed}
+          gaplessPlayback={gaplessPlayback}
+          refA={audioRefA}
+          refB={audioRefB}
+          onEnded={onAudioEnded}
+          onError={onAudioError}
+          onLoad={onAudioLoad}
+          onPause={onAudioPause}
+          onPlay={onAudioPlay}
+          onStatus={onAudioStatus}
+          style={styles.audioHost}
+        />
       )}
       {hasVisitedIptvTab && (
         <View
@@ -6047,520 +4890,169 @@ function MusicPlayer() {
         )}
       </BlurTargetView>
 
-      <View style={styles.bottomDock}>
-        <View
-          style={[
-            styles.dockContent,
-            { paddingBottom: Math.max(insets.bottom, 14) },
-          ]}
-        >
-          {currentTrack && (
-            <GlassSurface
-              blurTarget={libraryBlurTarget}
-              light={isLightTheme}
-              contentStyle={styles.miniPlayerContent}
-              intensity={35}
-              style={styles.miniPlayerGlass}
-            >
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Open player for ${currentTrack.title}`}
-                onPress={openPlayer}
-                style={styles.miniPlayer}
-              >
-                <Artwork seed={currentTrack.id} size={44} uri={getTrackArtworkUri(currentTrack)} styles={styles} />
-                <View style={styles.miniInfo}>
-                  <Text numberOfLines={1} style={styles.miniTitle}>{currentTrack.title}</Text>
-                  <Text numberOfLines={1} style={styles.miniArtist}>{currentTrack.artist}</Text>
-                  <ProgressBar
-                    compact
-                    currentTime={playback.currentTime}
-                    duration={playback.duration}
-                    onSeek={seekTo}
-                    styles={styles}
-                  />
-                </View>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Previous song"
-                  accessibilityHint="Hold to rewind the current song."
-                  onPressIn={(event) => {
-                    event.stopPropagation();
-                    seekHoldActiveRef.current = false;
-                  }}
-                  onLongPress={(event) => {
-                    event.stopPropagation();
-                    startSeeking(-1);
-                  }}
-                  onPressOut={stopSeeking}
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    if (seekHoldActiveRef.current) {
-                      seekHoldActiveRef.current = false;
-                      return;
-                    }
-                    moveTrack(-1);
-                  }}
-                  hitSlop={8}
-                  style={styles.miniSkipButton}
-                >
-                  <Text style={styles.miniSkipGlyph}>|◀</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={playback.playing ? 'Pause' : 'Play'}
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    togglePlayback();
-                  }}
-                  hitSlop={12}
-                  style={styles.miniPlayButton}
-                >
-                  <DockIcon name={playback.playing ? 'pause' : 'play'} color={COLORS.ink} />
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Next song"
-                  accessibilityHint="Hold to fast-forward the current song."
-                  onPressIn={(event) => {
-                    event.stopPropagation();
-                    seekHoldActiveRef.current = false;
-                  }}
-                  onLongPress={(event) => {
-                    event.stopPropagation();
-                    startSeeking(1);
-                  }}
-                  onPressOut={stopSeeking}
-                  onPress={(event) => {
-                    event.stopPropagation();
-                    if (seekHoldActiveRef.current) {
-                      seekHoldActiveRef.current = false;
-                      return;
-                    }
-                    moveTrack(1);
-                  }}
-                  hitSlop={8}
-                  style={styles.miniSkipButton}
-                >
-                  <Text style={styles.miniSkipGlyph}>▶|</Text>
-                </Pressable>
-              </Pressable>
-            </GlassSurface>
-          )}
-          {isBrowseMenuOpen && (
-            <GlassSurface
-              blurTarget={libraryBlurTarget}
-              light={isLightTheme}
-              contentStyle={styles.browseMenuContent}
-              intensity={78}
-              style={styles.browseMenu}
-            >
-              {BROWSE_MENU_MODES.map((mode) => {
-                const selected = browseMode === mode.id;
-                return (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={mode.label}
-                    accessibilityState={{ selected }}
-                    key={mode.id}
-                    onPress={() => {
-                      setBrowseMode(mode.id);
-                      setSelectedGroup(null);
-                      setSelectedPlaylistId(null);
-                      setIsBrowseMenuOpen(false);
-                      setIsSettingsOpen(false);
-                    }}
-                    style={[
-                      styles.addMenuOption,
-                      selected && styles.browseTabSelected,
-                    ]}
-                  >
-                    <DockIcon
-                      name={mode.icon}
-                      color={selected ? COLORS.accent : COLORS.secondaryText}
-                    />
-                    <Text
-                      style={[
-                        styles.addMenuOptionText,
-                        selected && styles.browseTabTextSelected,
-                      ]}
-                    >
-                      {mode.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </GlassSurface>
-          )}
-          <GlassSurface
-            blurTarget={libraryBlurTarget}
-            light={isLightTheme}
-            contentStyle={styles.navigationBarContent}
-            intensity={78}
-            style={styles.navigationBar}
-          >
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`Browse categories, current category ${activeBrowseMode.label}`}
-              accessibilityState={{ expanded: isBrowseMenuOpen }}
-              onPress={() => {
-                setIsIptvTab(false);
-                setIsBrowseMenuOpen((isOpen) => isIptvTab ? false : !isOpen);
-              }}
-              style={[
-                styles.browseTab,
-                isBrowseSelected && styles.browseTabSelected,
-              ]}
-            >
-              <DockIcon
-                name={activeBrowseMode.icon}
-                color={isBrowseSelected ? COLORS.dockSelectedText : COLORS.dockText}
-              />
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.browseTabText,
-                  isBrowseSelected && styles.browseTabTextSelected,
-                ]}
-              >
-                {isBrowseSelected ? activeBrowseMode.label : 'Browse'}
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Playlists"
-              accessibilityState={{ selected: isPlaylistsSelected }}
-              onPress={() => {
-                setIsIptvTab(false);
-                setIsBrowseMenuOpen(false);
-                setIsSettingsOpen(false);
-                setBrowseMode('playlists');
-                setSelectedGroup(null);
-                setSelectedPlaylistId(null);
-              }}
-              style={[
-                styles.browseTab,
-                isPlaylistsSelected && styles.browseTabSelected,
-              ]}
-            >
-              <DockIcon
-                name="playlists"
-                color={
-                  isPlaylistsSelected ? COLORS.dockSelectedText : COLORS.dockText
-                }
-              />
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.browseTabText,
-                  isPlaylistsSelected && styles.browseTabTextSelected,
-                ]}
-              >
-                Playlists
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Settings"
-              accessibilityState={{ selected: isSettingsOpen }}
-              onPress={() => {
-                setIsIptvTab(false);
-                setIsBrowseMenuOpen(false);
-                setIsSettingsOpen(true);
-              }}
-              style={[
-                styles.browseTab,
-                !isIptvTab && isSettingsOpen && styles.browseTabSelected,
-              ]}
-            >
-              <DockIcon
-                name="settings"
-                color={
-                  !isIptvTab && isSettingsOpen
-                    ? COLORS.dockSelectedText
-                    : COLORS.dockText
-                }
-              />
-              <Text
-                numberOfLines={1}
-                style={[
-                  styles.browseTabText,
-                  !isIptvTab && isSettingsOpen && styles.browseTabTextSelected,
-                ]}
-              >
-                Settings
-              </Text>
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="IPTV"
-              accessibilityState={{ selected: isIptvTab }}
-              onPress={() => {
-                setIsIptvTab(true);
-                setHasVisitedIptvTab(true);
-                setIsBrowseMenuOpen(false);
-                setIsSettingsOpen(false);
-              }}
-              style={[
-                styles.browseTab,
-                isIptvTab && styles.browseTabSelected,
-              ]}
-            >
-              <Text
-                style={[
-                  styles.browseTabText,
-                  isIptvTab && styles.browseTabTextSelected,
-                ]}
-              >
-                IPTV
-              </Text>
-            </Pressable>
-          </GlassSurface>
-        </View>
-      </View>
+      <BottomDock
+        bottomInset={insets.bottom}
+        currentTrack={currentTrack}
+        playback={playback}
+        isLight={isLightTheme}
+        colors={{
+          ink: COLORS.ink,
+          accent: COLORS.accent,
+          secondaryText: COLORS.secondaryText,
+          dockText: COLORS.dockText,
+          dockSelectedText: COLORS.dockSelectedText,
+        }}
+        styles={styles}
+        blurTarget={libraryBlurTarget}
+        browseMenuOpen={isBrowseMenuOpen}
+        browseModes={BROWSE_MENU_MODES}
+        browseMode={browseMode}
+        activeBrowseMode={activeBrowseMode}
+        isIptvTab={isIptvTab}
+        isSettingsOpen={isSettingsOpen}
+        onOpenPlayer={openPlayer}
+        onSeek={seekTo}
+        onPrevious={(event) => {
+          event.stopPropagation();
+          if (seekHoldActiveRef.current) {
+            seekHoldActiveRef.current = false;
+            return;
+          }
+          moveTrack(-1);
+        }}
+        onPreviousPressIn={(event) => {
+          event.stopPropagation();
+          seekHoldActiveRef.current = false;
+        }}
+        onPreviousLongPress={(event) => {
+          event.stopPropagation();
+          startSeeking(-1);
+        }}
+        onPreviousPressOut={stopSeeking}
+        onTogglePlayback={(event) => {
+          event.stopPropagation();
+          togglePlayback();
+        }}
+        onNext={(event) => {
+          event.stopPropagation();
+          if (seekHoldActiveRef.current) {
+            seekHoldActiveRef.current = false;
+            return;
+          }
+          moveTrack(1);
+        }}
+        onNextPressIn={(event) => {
+          event.stopPropagation();
+          seekHoldActiveRef.current = false;
+        }}
+        onNextLongPress={(event) => {
+          event.stopPropagation();
+          startSeeking(1);
+        }}
+        onNextPressOut={stopSeeking}
+        onSelectBrowseMode={(mode) => {
+          setBrowseMode(mode);
+          setSelectedGroup(null);
+          setSelectedPlaylistId(null);
+          setIsBrowseMenuOpen(false);
+          setIsSettingsOpen(false);
+        }}
+        onOpenPlaylists={() => {
+          setIsIptvTab(false);
+          setIsBrowseMenuOpen(false);
+          setIsSettingsOpen(false);
+          setBrowseMode('playlists');
+          setSelectedGroup(null);
+          setSelectedPlaylistId(null);
+        }}
+        onOpenSettings={() => {
+          setIsIptvTab(false);
+          setIsBrowseMenuOpen(false);
+          setIsSettingsOpen(true);
+        }}
+        onOpenIptv={() => {
+          setIsIptvTab(true);
+          setHasVisitedIptvTab(true);
+          setIsBrowseMenuOpen(false);
+          setIsSettingsOpen(false);
+        }}
+        onToggleBrowseMenu={() => {
+          setIsIptvTab(false);
+          setIsBrowseMenuOpen((isOpen) => isIptvTab ? false : !isOpen);
+        }}
+      />
 
-      <Modal
-        animationType="slide"
-        onRequestClose={() => setIsPlayerOpen(false)}
-        presentationStyle="fullScreen"
-        visible={isPlayerOpen && currentTrack !== null}
-      >
-        <SafeAreaView
-          style={[
-            styles.playerScreen,
-            { borderTopColor: PLAYER_THEMES[playerTheme], borderTopWidth: 2 },
-          ]}
-        >
-          <View style={styles.playerTopBar}>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Back to library"
-              onPress={() => setIsPlayerOpen(false)}
-              hitSlop={12}
-            >
-              <Text style={styles.closePlayer}>‹</Text>
-            </Pressable>
-            <View style={styles.playerTopCopy}>
-              <Text style={styles.eyebrow}>NOW PLAYING</Text>
-              <Text style={styles.playerTopTitle}>FROM YOUR LIBRARY</Text>
-            </View>
-            <View style={styles.playerTopActions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={sleepTimerEndsAt ? 'Change sleep timer' : 'Set sleep timer'}
-                onPress={() => setIsSleepTimerOpen(true)}
-                style={styles.queueButton}
-              >
-                <Text style={styles.equalizerButtonIcon}>{sleepTimerEndsAt ? '◷' : '○'}</Text>
-                {sleepTimerEndsAt && <Text style={styles.queueButtonCount}>{sleepTimerRemainingMinutes}</Text>}
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Open queue, ${playbackQueue.length} songs`}
-                onPress={() => {
-                  setIsAddingQueueTracks(false);
-                  setIsQueueOpen(true);
-                }}
-                style={styles.queueButton}
-              >
-                <Text style={styles.equalizerButtonIcon}>☷</Text>
-                <Text style={styles.queueButtonCount}>{playbackQueue.length}</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  Platform.OS === 'web'
-                    ? 'Equalizer is unavailable in the web player'
-                    : 'Open equalizer'
-                }
-                accessibilityState={{ disabled: !equalizerLoaded }}
-                disabled={!equalizerLoaded}
-                onPress={() => {
-                  if (Platform.OS === 'web') {
-                    setNotice('Equalizer processing is available in the iOS and Android apps.');
-                    return;
-                  }
-                  setIsEqualizerOpen(true);
-                }}
-                style={styles.equalizerButton}
-              >
-                <Text style={styles.equalizerButtonIcon}>♫</Text>
-              </Pressable>
-            </View>
-          </View>
-
-          <ScrollView
-            contentContainerStyle={styles.playerContent}
-            showsVerticalScrollIndicator={false}
-          >
-            {currentTrack && (
-              <GlassSurface light={isLightTheme} contentStyle={styles.artworkFrameContent} intensity={30} style={styles.artworkFrame}>
-                <Artwork
-                  seed={currentTrack.id}
-                  size={playerArtworkSize - 18}
-                  uri={getTrackArtworkUri(currentTrack)}
-                  styles={styles}
-                />
-              </GlassSurface>
-            )}
-            <View style={styles.nowPlayingInfo}>
-              <Text numberOfLines={2} style={styles.nowPlayingTitle}>
-                {currentTrack?.title}
-              </Text>
-              <Text numberOfLines={1} style={styles.nowPlayingArtist}>
-                {currentTrack?.artist}
-              </Text>
-            </View>
-
-            <GlassSurface light={isLightTheme} contentStyle={styles.playerProgress} intensity={26} style={styles.progressGlass}>
-              <ProgressBar
-                currentTime={playback.currentTime}
-                duration={playback.duration}
-                draggable
-                onSeek={seekTo}
-                styles={styles}
-              />
-            </GlassSurface>
-            <View style={styles.volumeControl}>
-              <Text style={styles.volumeIcon}>−</Text>
-              <Slider
-                accessibilityLabel={
-                  Platform.OS === 'web' ? 'Playback volume' : 'System media volume'
-                }
-                maximumTrackTintColor={COLORS.border}
-                maximumValue={1}
-                minimumTrackTintColor={COLORS.accent}
-                minimumValue={0}
-                onValueChange={changeVolume}
-                style={styles.volumeSlider}
-                value={playerVolume}
-              />
-              <Text style={styles.volumeValue}>{Math.round(playerVolume * 100)}%</Text>
-            </View>
-            <ScrollView
-              accessibilityLabel="Playback speed"
-              contentContainerStyle={styles.filterChips}
-              horizontal
-              showsHorizontalScrollIndicator={false}
-            >
-              {[0.75, 1, 1.25, 1.5, 2].map((speed) => (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: playbackSpeed === speed }}
-                  key={speed}
-                  onPress={() => setPlaybackSpeed(speed)}
-                  style={[
-                    styles.filterChip,
-                    playbackSpeed === speed && styles.filterChipSelected,
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.filterChipText,
-                      playbackSpeed === speed && styles.filterChipTextSelected,
-                    ]}
-                  >
-                    {speed}x
-                  </Text>
-                </Pressable>
-              ))}
-            </ScrollView>
-
-            <GlassSurface light={isLightTheme} contentStyle={styles.controls} intensity={30} style={styles.controlsGlass}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Toggle shuffle"
-                accessibilityState={{ checked: isShuffling }}
-                onPress={toggleShuffle}
-                style={styles.sideControl}
-              >
-                <Text style={[styles.controlGlyph, isShuffling && styles.selectedControl]}>⤨</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Previous song"
-                accessibilityHint="Hold to rewind the current song."
-                onPressIn={() => {
-                  seekHoldActiveRef.current = false;
-                }}
-                onLongPress={() => startSeeking(-1)}
-                onPressOut={stopSeeking}
-                onPress={() => {
-                  if (seekHoldActiveRef.current) {
-                    seekHoldActiveRef.current = false;
-                    return;
-                  }
-                  moveTrack(-1);
-                }}
-                style={styles.skipButton}
-              >
-                <Text style={styles.skipGlyph}>|◀</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={playback.playing ? 'Pause' : 'Play'}
-                onPress={togglePlayback}
-                style={styles.mainPlayButton}
-              >
-                <Text style={styles.mainPlayGlyph}>{playback.playing ? 'Ⅱ' : '▶'}</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Next song"
-                accessibilityHint="Hold to fast-forward the current song."
-                onPressIn={() => {
-                  seekHoldActiveRef.current = false;
-                }}
-                onLongPress={() => startSeeking(1)}
-                onPressOut={stopSeeking}
-                onPress={() => {
-                  if (seekHoldActiveRef.current) {
-                    seekHoldActiveRef.current = false;
-                    return;
-                  }
-                  moveTrack(1);
-                }}
-                style={styles.skipButton}
-              >
-                <Text style={styles.skipGlyph}>▶|</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={
-                  isRepeating
-                    ? 'Repeat one; press for repeat all'
-                    : isRepeatAll
-                      ? 'Repeat all; press to turn repeat off'
-                      : 'Repeat off; press for repeat one'
-                }
-                onPress={() => {
-                  if (!isRepeating && !isRepeatAll) {
-                    setIsRepeating(true);
-                  } else if (isRepeating) {
-                    setIsRepeating(false);
-                    setIsRepeatAll(true);
-                  } else {
-                    setIsRepeatAll(false);
-                  }
-                }}
-                style={styles.sideControl}
-              >
-                <Text style={[
-                  styles.controlGlyph,
-                  (isRepeating || isRepeatAll) && styles.selectedControl,
-                ]}>
-                  {isRepeating ? '↻1' : isRepeatAll ? '↻∞' : '↻'}
-                </Text>
-              </Pressable>
-            </GlassSurface>
-
-            <View style={styles.playerFooter}>
-              <Text style={styles.localFileGlyph}>▣</Text>
-              <Text style={styles.localFileText}>PLAYING FROM THIS DEVICE</Text>
-            </View>
-          </ScrollView>
-        </SafeAreaView>
-      </Modal>
+      <NowPlayingSheet
+        visible={isPlayerOpen}
+        track={currentTrack}
+        theme={theme}
+        isLight={isLightTheme}
+        colors={{ accent: COLORS.accent, border: COLORS.border }}
+        styles={styles}
+        artworkSize={playerArtworkSize}
+        playerTheme={playerTheme}
+        playback={playback}
+        playbackSpeed={playbackSpeed}
+        playerVolume={playerVolume}
+        isShuffling={isShuffling}
+        isRepeating={isRepeating}
+        isRepeatAll={isRepeatAll}
+        sleepTimerEndsAt={sleepTimerEndsAt}
+        sleepTimerRemainingMinutes={sleepTimerRemainingMinutes}
+        playbackQueueLength={playbackQueue.length}
+        equalizerLoaded={equalizerLoaded}
+        onClose={() => setIsPlayerOpen(false)}
+        onOpenSleepTimer={() => setIsSleepTimerOpen(true)}
+        onOpenQueue={() => {
+          setIsAddingQueueTracks(false);
+          setIsQueueOpen(true);
+        }}
+        onOpenEqualizer={() => {
+          if (Platform.OS === 'web') {
+            setNotice('Equalizer processing is available in the iOS and Android apps.');
+          } else {
+            setIsEqualizerOpen(true);
+          }
+        }}
+        onSeek={seekTo}
+        onVolumeChange={changeVolume}
+        onPlaybackSpeedChange={setPlaybackSpeed}
+        onToggleShuffle={toggleShuffle}
+        onPrevious={() => {
+          if (seekHoldActiveRef.current) {
+            seekHoldActiveRef.current = false;
+            return;
+          }
+          moveTrack(-1);
+        }}
+        onPreviousPressIn={() => {
+          seekHoldActiveRef.current = false;
+        }}
+        onPreviousLongPress={() => startSeeking(-1)}
+        onNext={() => {
+          if (seekHoldActiveRef.current) {
+            seekHoldActiveRef.current = false;
+            return;
+          }
+          moveTrack(1);
+        }}
+        onNextPressIn={() => {
+          seekHoldActiveRef.current = false;
+        }}
+        onNextLongPress={() => startSeeking(1)}
+        onPressOut={stopSeeking}
+        onTogglePlayback={togglePlayback}
+        onRepeatChange={() => {
+          if (!isRepeating && !isRepeatAll) {
+            setIsRepeating(true);
+          } else if (isRepeating) {
+            setIsRepeating(false);
+            setIsRepeatAll(true);
+          } else {
+            setIsRepeatAll(false);
+          }
+        }}
+      />
       <Modal
         animationType="slide"
         onRequestClose={() => setDuplicateReviewGroups([])}
@@ -6616,399 +5108,71 @@ function MusicPlayer() {
           </SafeAreaView>
         </View>
       </Modal>
-      <Modal
-        animationType="slide"
-        onRequestClose={() => setIsQueueOpen(false)}
-        transparent
+      <QueueSheet
         visible={isQueueOpen}
-      >
-        <View style={styles.detailsBackdrop}>
-          <Pressable
-            accessible={false}
-            onPress={() => setIsQueueOpen(false)}
-            style={StyleSheet.absoluteFill}
-          />
-          <SafeAreaView style={[styles.detailsSheet, styles.queueSheet]}>
-            <View style={styles.detailsHeader}>
-              <View style={styles.detailsHeading}>
-                <Text style={styles.eyebrow}>{isAddingQueueTracks ? 'YOUR LIBRARY' : 'PLAYBACK QUEUE'}</Text>
-                <Text style={styles.detailsTitle}>
-                  {isAddingQueueTracks ? 'Add songs' : `Up next · ${playbackQueue.length}`}
-                </Text>
-                {!isAddingQueueTracks && (
-                  <Text style={styles.queueHint}>Drag ⠿ to rearrange</Text>
-                )}
-              </View>
-              <View style={styles.queueHeaderActions}>
-                {!isAddingQueueTracks && playbackQueue.length > 0 && (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="Clear playback queue"
-                    onPress={() => {
-                      const clearQueue = () => {
-                        setPlaybackQueueSynced([]);
-                        setNotice('Playback queue cleared.');
-                      };
-                      if (Platform.OS === 'web') {
-                        if (globalThis.confirm('Clear the playback queue?')) clearQueue();
-                      } else {
-                        Alert.alert(
-                          'Clear playback queue?',
-                          'This removes queue entries only. Your library and playlists will remain unchanged.',
-                          [
-                            { text: 'Cancel', style: 'cancel' },
-                            { text: 'Clear', style: 'destructive', onPress: clearQueue },
-                          ],
-                        );
-                      }
-                    }}
-                    style={styles.queueAddButton}
-                  >
-                    <Text style={styles.queueAddButtonText}>CLEAR</Text>
-                  </Pressable>
-                )}
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={isAddingQueueTracks ? 'Back to queue' : 'Add songs to queue'}
-                  onPress={() => setIsAddingQueueTracks((value) => !value)}
-                  style={styles.queueAddButton}
-                >
-                  <Text style={styles.queueAddButtonText}>{isAddingQueueTracks ? 'QUEUE' : '＋ ADD'}</Text>
-                </Pressable>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Close playback queue"
-                  onPress={() => setIsQueueOpen(false)}
-                  hitSlop={10}
-                >
-                  <Text style={styles.detailsClose}>×</Text>
-                </Pressable>
-              </View>
-            </View>
-            <ScrollView
-              contentContainerStyle={styles.queueList}
-              keyboardShouldPersistTaps="handled"
-              showsVerticalScrollIndicator={false}
-            >
-              {isAddingQueueTracks ? (
-                tracks.filter((track) =>
-                  track.unavailable !== true &&
-                  !playbackQueue.some((item) => item.id === track.id),
-                ).length === 0 ? (
-                  <Text style={styles.playlistEmptyHint}>Every library song is already in the queue.</Text>
-                ) : (
-                  tracks
-                    .filter((track) =>
-                      track.unavailable !== true &&
-                      !playbackQueue.some((item) => item.id === track.id),
-                    )
-                    .map((track) => (
-                      <View
-                        key={track.id}
-                        style={[
-                          styles.queueRow,
-                          draggingQueueTrackId === track.id && styles.queueRowDragging,
-                        ]}
-                      >
-                        <Artwork seed={track.id} size={42} uri={getTrackArtworkUri(track)} styles={styles} />
-                        <View style={styles.queueTrackCopy}>
-                          <Text numberOfLines={1} style={styles.queueTrackTitle}>{track.title}</Text>
-                          <Text numberOfLines={1} style={styles.queueTrackArtist}>{track.artist}</Text>
-                        </View>
-                        <Pressable
-                          accessibilityRole="button"
-                          accessibilityLabel={`Add ${track.title} to queue`}
-                          onPress={() => addTracksToQueue([track], track.title)}
-                          style={styles.queueActionButton}
-                        >
-                          <Text style={styles.queueAddButtonText}>＋</Text>
-                        </Pressable>
-                      </View>
-                    ))
-                )
-              ) : playbackQueue.length === 0 ? (
-                <Text style={styles.playlistEmptyHint}>The playback queue is empty.</Text>
-              ) : (
-                playbackQueue.map((track, index) => (
-                  <Animated.View
-                    key={track.id}
-                    style={[
-                      styles.queueRow,
-                      draggingQueueTrackId === track.id && styles.queueRowDragging,
-                      Platform.OS === 'web' &&
-                        queueRowOffsets.has(track.id) && {
-                          transform: [
-                            { translateY: queueRowOffsets.get(track.id) ?? 0 },
-                          ],
-                        },
-                    ]}
-                  >
-                    <Artwork seed={track.id} size={42} uri={getTrackArtworkUri(track)} styles={styles} />
-                    <QueueDragHandle
-                      id={track.id}
-                      index={index}
-                      onDragStateChange={setDraggingQueueTrackId}
-                      onMove={moveQueueTrack}
-                      styles={styles}
-                      title={track.title}
-                    />
-                    <View style={styles.queueTrackCopy}>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.queueTrackTitle,
-                          currentTrack?.id === track.id && styles.activeTrackTitle,
-                        ]}
-                      >
-                        {currentTrack?.id === track.id ? '♫  ' : ''}{track.title}
-                      </Text>
-                      <Text numberOfLines={1} style={styles.queueTrackArtist}>{track.artist}</Text>
-                    </View>
-                    <View style={styles.queueActions}>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`Remove ${track.title} from queue`}
-                        onPress={() => removeQueueTrack(track, index)}
-                        style={styles.queueActionButton}
-                      >
-                        <Text style={styles.removeButtonText}>×</Text>
-                      </Pressable>
-                    </View>
-                  </Animated.View>
-                ))
-              )}
-            </ScrollView>
-          </SafeAreaView>
-        </View>
-      </Modal>
-      <Modal
-        animationType="fade"
-        onRequestClose={() => setTrackOptionsTrack(null)}
-        transparent
-        visible={trackOptionsTrack !== null}
-      >
-        <View style={styles.detailsBackdrop}>
-          <Pressable
-            accessible={false}
-            onPress={() => setTrackOptionsTrack(null)}
-            style={StyleSheet.absoluteFill}
-          />
-          <SafeAreaView style={[styles.detailsSheet, styles.trackOptionsSheet]}>
-            <View style={styles.detailsHeader}>
-              <View style={styles.detailsHeading}>
-                <Text style={styles.eyebrow}>SONG OPTIONS</Text>
-                <Text numberOfLines={1} style={styles.detailsTitle}>
-                  {trackOptionsTrack?.title}
-                </Text>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close song options"
-                onPress={() => setTrackOptionsTrack(null)}
-                hitSlop={10}
-              >
-                <Text style={styles.detailsClose}>×</Text>
-              </Pressable>
-            </View>
-            <View style={styles.trackOptionsList}>
-              {trackOptionsTrack?.unavailable === true && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel="Rescan folders to restore unavailable track"
-                  onPress={() => {
-                    setTrackOptionsTrack(null);
-                    setDropFolderScanRequest((request) => request + 1);
-                    void scanExistingMusicFolder();
-                  }}
-                  style={({ pressed }) => [
-                    styles.trackOption,
-                    pressed && styles.buttonPressed,
-                  ]}
-                >
-                  <Text style={styles.trackOptionText}>Restore access / rescan</Text>
-                </Pressable>
-              )}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Add ${trackOptionsTrack?.title ?? 'song'} to playback queue`}
-                onPress={() => {
-                  if (trackOptionsTrack) {
-                    addTracksToQueue([trackOptionsTrack], trackOptionsTrack.title);
-                  }
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.trackOptionText}>Add to queue</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Manage playlists for ${trackOptionsTrack?.title ?? 'song'}`}
-                accessibilityState={{ disabled: !playlistsReady }}
-                disabled={!playlistsReady}
-                onPress={() => {
-                  if (trackOptionsTrack) setPlaylistTrack(trackOptionsTrack);
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  pressed && styles.buttonPressed,
-                  !playlistsReady && styles.buttonDisabled,
-                ]}
-              >
-                <Text style={styles.trackOptionText}>Manage playlists</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Edit metadata for ${trackOptionsTrack?.title ?? 'song'}`}
-                onPress={() => {
-                  if (trackOptionsTrack) openMetadataEditor(trackOptionsTrack);
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.trackOptionText}>Edit metadata</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`View tags for ${trackOptionsTrack?.title ?? 'song'}`}
-                onPress={() => {
-                  if (trackOptionsTrack) setDetailsTrack(trackOptionsTrack);
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.trackOptionText}>View information</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Change artwork for ${trackOptionsTrack?.title ?? 'song'}`}
-                onPress={() => {
-                  if (trackOptionsTrack) void changeTrackArtwork(trackOptionsTrack);
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.trackOptionText}>Change artwork</Text>
-              </Pressable>
-              {trackOptionsTrack?.customArtworkUri && (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`Clear custom artwork for ${trackOptionsTrack.title}`}
-                  onPress={() => {
-                    if (trackOptionsTrack) void clearTrackArtwork(trackOptionsTrack);
-                    setTrackOptionsTrack(null);
-                  }}
-                  style={({ pressed }) => [
-                    styles.trackOption,
-                    pressed && styles.buttonPressed,
-                  ]}
-                >
-                  <Text style={styles.trackOptionText}>Clear custom artwork</Text>
-                </Pressable>
-              )}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={`Remove ${trackOptionsTrack?.title ?? 'song'} from library`}
-                onPress={() => {
-                  if (trackOptionsTrack) removeTrack(trackOptionsTrack);
-                  setTrackOptionsTrack(null);
-                }}
-                style={({ pressed }) => [
-                  styles.trackOption,
-                  styles.trackOptionDestructive,
-                  pressed && styles.buttonPressed,
-                ]}
-              >
-                <Text style={styles.trackOptionDestructiveText}>Remove from library</Text>
-              </Pressable>
-            </View>
-          </SafeAreaView>
-        </View>
-      </Modal>
-      <Modal
-        animationType="fade"
-        onRequestClose={() => setDetailsTrack(null)}
-        transparent
-        visible={detailsTrack !== null}
-      >
-        <View style={styles.detailsBackdrop}>
-          <Pressable
-            accessible={false}
-            onPress={() => setDetailsTrack(null)}
-            style={StyleSheet.absoluteFill}
-          />
-          <SafeAreaView style={styles.detailsSheet}>
-            <View style={styles.detailsHeader}>
-              <View style={styles.detailsHeading}>
-                <Text style={styles.eyebrow}>TRACK INFORMATION</Text>
-                <Text numberOfLines={1} style={styles.detailsTitle}>
-                  {detailsTrack?.title}
-                </Text>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close song details"
-                onPress={() => setDetailsTrack(null)}
-                hitSlop={10}
-              >
-                <Text style={styles.detailsClose}>×</Text>
-              </Pressable>
-            </View>
-            <ScrollView
-              contentContainerStyle={styles.detailsList}
-              showsVerticalScrollIndicator={false}
-            >
-              {Object.entries(detailsTrack?.metadata ?? {})
-                .sort(([first], [second]) =>
-                  first === 'Title' ? -1 : second === 'Title' ? 1 :
-                    first === 'Artist' ? -1 : second === 'Artist' ? 1 :
-                      compareMetadataValues(first, second),
-                )
-                .map(([field, value]) => (
-                  <View key={field} style={styles.metadataRow}>
-                    <Text style={styles.metadataLabel}>{field}</Text>
-                    <Text selectable style={styles.metadataValue}>{value}</Text>
-                  </View>
-                ))}
-                {(detailsTrack?.lyrics || detailsTrack?.metadata?.Lyrics) && (
-                  <View style={styles.metadataRow}>
-                    <Text style={styles.metadataLabel}>Lyrics</Text>
-                    <Text selectable style={styles.metadataValue}>
-                      {detailsTrack.lyrics ?? detailsTrack.metadata?.Lyrics}
-                    </Text>
-                  </View>
-                )}
-              {detailsTrack?.aiAnalyzedAt !== undefined && (
-                <View style={styles.metadataRow}>
-                  <Text style={styles.metadataLabel}>AI tags</Text>
-                  <Text selectable style={styles.metadataValue}>
-                    {detailsTrack.aiError
-                      ? 'Could not analyze this audio file.'
-                      : detailsTrack.aiTags?.length
-                        ? detailsTrack.aiTags
-                            .map(({ category, label }) => `${category}: ${label}`)
-                            .join(' · ')
-                        : 'No confident tags found.'}
-                  </Text>
-                </View>
-              )}
-            </ScrollView>
-          </SafeAreaView>
-        </View>
-      </Modal>
+        tracks={tracks}
+        playbackQueue={playbackQueue}
+        currentTrack={currentTrack}
+        isAddingQueueTracks={isAddingQueueTracks}
+        draggingQueueTrackId={draggingQueueTrackId}
+        queueRowOffsets={queueRowOffsets}
+        styles={styles}
+        onClose={() => setIsQueueOpen(false)}
+        onToggleAdding={() => setIsAddingQueueTracks((value) => !value)}
+        onClear={() => {
+          setPlaybackQueueSynced([]);
+          setNotice('Playback queue cleared.');
+        }}
+        onAddTrack={(track) => addTracksToQueue([track], track.title)}
+        onMoveTrack={moveQueueTrack}
+        onDragStateChange={setDraggingQueueTrackId}
+        onRemoveTrack={removeQueueTrack}
+      />
+      <TrackOptionsSheet
+        track={trackOptionsTrack}
+        playlistsReady={playlistsReady}
+        styles={styles}
+        onClose={() => setTrackOptionsTrack(null)}
+        onRestore={() => {
+          setTrackOptionsTrack(null);
+          setDropFolderScanRequest((request) => request + 1);
+          void scanExistingMusicFolder();
+        }}
+        onAddToQueue={() => {
+          if (trackOptionsTrack) addTracksToQueue([trackOptionsTrack], trackOptionsTrack.title);
+          setTrackOptionsTrack(null);
+        }}
+        onManagePlaylists={() => {
+          if (trackOptionsTrack) setPlaylistTrack(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onEditMetadata={() => {
+          if (trackOptionsTrack) openMetadataEditor(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onViewDetails={() => {
+          if (trackOptionsTrack) setDetailsTrack(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onChangeArtwork={() => {
+          if (trackOptionsTrack) void changeTrackArtwork(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onClearArtwork={() => {
+          if (trackOptionsTrack) void clearTrackArtwork(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onRemove={() => {
+          if (trackOptionsTrack) removeTrack(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+      />
+      <TrackDetailsSheet
+        track={detailsTrack}
+        styles={styles}
+        formatMetadataValue={compareMetadataValues}
+        onClose={() => setDetailsTrack(null)}
+      />
       <Modal
         animationType="slide"
         onRequestClose={() => setPlaylistTrack(null)}
@@ -7264,65 +5428,27 @@ function MusicPlayer() {
           </SafeAreaView>
         </View>
       </Modal>
-      <Modal
-        animationType="slide"
-        onRequestClose={() => setIsSleepTimerOpen(false)}
-        transparent
+      <SleepTimerSheet
         visible={isSleepTimerOpen}
-      >
-        <View style={styles.detailsBackdrop}>
-          <Pressable
-            accessible={false}
-            onPress={() => setIsSleepTimerOpen(false)}
-            style={StyleSheet.absoluteFill}
-          />
-          <SafeAreaView style={[styles.detailsSheet, styles.trackOptionsSheet]}>
-            <View style={styles.detailsHeader}>
-              <View style={styles.detailsHeading}>
-                <Text style={styles.eyebrow}>PLAYBACK</Text>
-                <Text style={styles.detailsTitle}>Sleep timer</Text>
-              </View>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="Close sleep timer"
-                onPress={() => setIsSleepTimerOpen(false)}
-                hitSlop={10}
-              >
-                <Text style={styles.detailsClose}>×</Text>
-              </Pressable>
-            </View>
-            <View style={styles.trackOptionsList}>
-              {[0, 15, 30, 45, 60].map((minutes) => (
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: sleepTimerMinutes === minutes }}
-                  key={minutes}
-                  onPress={() => {
-                    setSleepTimerMinutes(minutes);
-                    const endAt = minutes > 0 ? Date.now() + minutes * 60_000 : null;
-                    setSleepTimerEndsAt(endAt);
-                    setSleepTimerRemainingMinutes(minutes);
-                    if (endAt === null) {
-                      void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
-                    }
-                    setNotice(
-                      minutes > 0
-                        ? `Sleep timer set for ${minutes} minutes.`
-                        : 'Sleep timer canceled.',
-                    );
-                    setIsSleepTimerOpen(false);
-                  }}
-                  style={styles.trackOption}
-                >
-                  <Text style={styles.trackOptionText}>
-                    {minutes === 0 ? 'Off' : `${minutes} minutes`}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          </SafeAreaView>
-        </View>
-      </Modal>
+        selectedMinutes={sleepTimerMinutes}
+        styles={styles}
+        onClose={() => setIsSleepTimerOpen(false)}
+        onSelect={(minutes) => {
+          setSleepTimerMinutes(minutes);
+          const endAt = minutes > 0 ? Date.now() + minutes * 60_000 : null;
+          setSleepTimerEndsAt(endAt);
+          setSleepTimerRemainingMinutes(minutes);
+          if (endAt === null) {
+            void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
+          }
+          setNotice(
+            minutes > 0
+              ? `Sleep timer set for ${minutes} minutes.`
+              : 'Sleep timer canceled.',
+          );
+          setIsSleepTimerOpen(false);
+        }}
+      />
       <EqualizerSheet
         light={isLightTheme}
         onChange={changeEqualizerSettings}
