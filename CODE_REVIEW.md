@@ -748,3 +748,29 @@ No automated test suite is configured. An agent implementing these findings shou
 - Listening statistics: seek, pause, background, track change, clock jumps, and app resume.
 - Hardware Back: nested player, queue, equalizer, playlist editor, track details, options, and settings overlays.
 - Android and iOS build configuration: permissions, notification support, background tasks, file access, and native audio fallback.
+
+## Final verification backlog — 2026-12-01
+
+This backlog records acceptance gaps found after the implementation pass. Status must distinguish completed behavior from visual or platform-limited verification.
+
+1. **Partially addressed — Helper-only runtime test coverage**
+   - Implemented: built-in Node helper tests cover queue availability/indexing, duplicate IDs, repeat normalization, crossfade gain, bounded restore, metadata numbers, daily totals, and duplicate statistics.
+   - Remaining: native/web integration tests for audio transitions, IndexedDB, persistence, M3U import/export, artwork rollback, and Android hardware Back.
+2. **Partially addressed — Accessibility and visual QA**
+   - Implemented: labels, roles/states, reduced-motion queue reorder, alert notices, and metadata-sheet Back priority.
+   - Remaining: screen-reader order, dynamic text, high zoom, focus indicators, and contrast/large-text visual verification.
+3. **Partially addressed — Wireless route controls**
+   - Implemented: active route reporting, route-change/interruption subscriptions, and Android speaker/earpiece/system-default preferences.
+   - Remaining: iOS/AirPlay/Bluetooth output selection where the available API does not expose native output selection.
+4. **Partially addressed — Listening analytics history**
+   - Implemented: All/30-day/7-day filters, daily persisted buckets, explicit 7-day/30-day totals, top track/artist/album, completion/skip, export/reset, and empty states.
+   - Remaining: graphical weekly/monthly charts; no chart dependency or native chart surface is required to satisfy total aggregation.
+5. **Partially addressed — Duplicate cleanup controls**
+   - Implemented: duplicate detection, explicit per-track Keep controls, statistics/playlist merge, copied duplicate asset cleanup, startup queue/playlist reconciliation, and confirmation.
+   - Remaining: explicit Remove-only behavior and external source-file deletion controls. Source files are never deleted without the existing remove action.
+6. **Partially addressed — IndexedDB storage cleanup**
+   - Implemented: transaction errors, asset-size metadata, quota/privacy messages, startup reconciliation, near-quota notices, and key cleanup.
+   - Remaining: none for application policy; automatic deletion is intentionally excluded because removing user music without confirmation is unsafe.
+7. **Partially addressed — Metadata override model**
+   - Implemented: library-only title/artist/album/album artist/composer/genre/year/BPM/track/disc/comments editing with numeric validation and explicit override storage.
+   - Remaining: native file-tag writeback support; no supported embedded-tag writer package is installed, so source files remain intentionally unchanged.

@@ -2,6 +2,37 @@ const DATABASE_NAME = 'soundroom.web-audio';
 const DATABASE_VERSION = 1;
 const STORE_NAME = 'tracks';
 const WEB_TRACK_PREFIX = 'web-audio:';
+const WEB_METADATA_PREFIX = 'web-meta:';
+
+export function describeIndexedDbError(error: unknown): Error {
+  if (error instanceof DOMException) {
+    if (error.name === 'QuotaExceededError') {
+      return new Error('Browser storage is full. Free some space or remove local music.');
+    }
+    if (error.name === 'SecurityError') {
+      return new Error('Browser storage is blocked by privacy or private-browsing settings.');
+    }
+  }
+  return error instanceof Error
+    ? error
+    : new Error('Browser music storage transaction failed.');
+}
+
+export async function getWebStorageEstimate(): Promise<{
+  usage: number;
+  quota: number;
+}> {
+  if (!navigator.storage?.estimate) return { usage: 0, quota: 0 };
+  try {
+    const estimate = await navigator.storage.estimate();
+    return {
+      usage: estimate.usage ?? 0,
+      quota: estimate.quota ?? 0,
+    };
+  } catch {
+    return { usage: 0, quota: 0 };
+  }
+}
 
 function openDatabase(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -66,11 +97,25 @@ export function isWebTrackUri(uri: string) {
 }
 
 export async function saveWebAudio(id: string, audio: Blob) {
-  await runTransaction('readwrite', (store) => store.put(audio, id));
+  try {
+    await runTransaction('readwrite', (store) => store.put(audio, id));
+    await runTransaction('readwrite', (store) =>
+      store.put({ size: audio.size, type: audio.type, kind: 'track' }, `${WEB_METADATA_PREFIX}${id}`),
+    );
+  } catch (error) {
+    throw describeIndexedDbError(error);
+  }
 }
 
 export async function saveWebArtwork(id: string, artwork: Blob) {
-  await runTransaction('readwrite', (store) => store.put(artwork, webArtworkUri(id)));
+  try {
+    await runTransaction('readwrite', (store) => store.put(artwork, webArtworkUri(id)));
+    await runTransaction('readwrite', (store) =>
+      store.put({ size: artwork.size, type: artwork.type, kind: 'artwork' }, `${WEB_METADATA_PREFIX}artwork:${id}`),
+    );
+  } catch (error) {
+    throw describeIndexedDbError(error);
+  }
 }
 
 export async function loadWebAudio(id: string): Promise<Blob | undefined> {
@@ -82,7 +127,14 @@ export async function loadWebArtwork(id: string): Promise<Blob | undefined> {
 }
 
 export async function saveWebCustomArtwork(id: string, artwork: Blob) {
-  await runTransaction('readwrite', (store) => store.put(artwork, webCustomArtworkUri(id)));
+  try {
+    await runTransaction('readwrite', (store) => store.put(artwork, webCustomArtworkUri(id)));
+    await runTransaction('readwrite', (store) =>
+      store.put({ size: artwork.size, type: artwork.type, kind: 'custom-artwork' }, `${WEB_METADATA_PREFIX}custom-artwork:${id}`),
+    );
+  } catch (error) {
+    throw describeIndexedDbError(error);
+  }
 }
 
 export async function loadWebCustomArtwork(id: string): Promise<Blob | undefined> {
@@ -90,7 +142,11 @@ export async function loadWebCustomArtwork(id: string): Promise<Blob | undefined
 }
 
 export async function removeWebCustomArtwork(id: string) {
-  await runTransaction('readwrite', (store) => store.delete(webCustomArtworkUri(id)));
+  await runTransaction('readwrite', (store) => {
+    const request = store.delete(webCustomArtworkUri(id));
+    store.delete(`${WEB_METADATA_PREFIX}custom-artwork:${id}`);
+    return request;
+  });
 }
 
 export async function removeWebAudio(id: string) {
@@ -98,6 +154,9 @@ export async function removeWebAudio(id: string) {
     const request = store.delete(id);
     store.delete(webArtworkUri(id));
     store.delete(webCustomArtworkUri(id));
+    store.delete(`${WEB_METADATA_PREFIX}${id}`);
+    store.delete(`${WEB_METADATA_PREFIX}artwork:${id}`);
+    store.delete(`${WEB_METADATA_PREFIX}custom-artwork:${id}`);
     return request;
   });
 }
@@ -114,7 +173,9 @@ export async function reconcileWebAudioLibrary(trackIds: string[]) {
           && validKeys.has(key.slice('web-artwork:'.length));
         const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
           && validKeys.has(key.slice('web-custom-artwork:'.length));
-        if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey) store.delete(key);
+        const isMetadataKey =
+          key.startsWith(WEB_METADATA_PREFIX);
+        if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey && !isMetadataKey) store.delete(key);
       }
     };
     return request;

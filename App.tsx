@@ -30,6 +30,7 @@ import {
   AppState,
   ActivityIndicator,
   Alert,
+  AccessibilityInfo,
   Animated,
   BackHandler,
   FlatList,
@@ -72,6 +73,7 @@ import {
 } from './musicAiBackground';
 import { MUSIC_AI_ANALYSIS_VERSION, type MusicAiTag } from './musicAiTypes';
 import { THEME_COLORS, type ThemeColors, type ThemeMode } from './theme';
+import reviewHelpers from './reviewHelpers.cjs';
 import {
   isWebTrackUri,
   loadWebAudio,
@@ -80,6 +82,7 @@ import {
   removeWebAudio,
   removeWebCustomArtwork,
   reconcileWebAudioLibrary,
+  getWebStorageEstimate,
   saveWebAudio,
   saveWebArtwork,
   saveWebCustomArtwork,
@@ -98,6 +101,7 @@ const SLEEP_TIMER_KEY = 'soundroom.sleep-timer.v1';
 const PLAYER_THEME_KEY = 'soundroom.player-theme.v1';
 const PLAYBACK_SESSION_KEY = 'soundroom.playback-session.v1';
 const PLAYBACK_SPEED_KEY = 'soundroom.playback-speed.v1';
+const AUDIO_ROUTE_KEY = 'soundroom.audio-route.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
 const TRACK_METADATA_VERSION = 5;
@@ -132,6 +136,10 @@ type Track = {
   playCount?: number;
   lastPlayedAt?: number;
   listeningSeconds?: number;
+  dailyListening?: Record<string, number>;
+  completedCount?: number;
+  skippedCount?: number;
+  firstPlayedAt?: number;
   customArtworkUri?: string;
   artworkUri?: string;
   metadata?: Record<string, string>;
@@ -140,6 +148,14 @@ type Track = {
   albumArtist?: string;
   composer?: string;
   genre?: string;
+  year?: string;
+  bpm?: number;
+  trackNumber?: number;
+  discNumber?: number;
+  comments?: string;
+  metadataOverrides?: Partial<
+    Pick<Track, 'title' | 'artist' | 'album' | 'albumArtist' | 'composer' | 'genre' | 'year' | 'bpm' | 'trackNumber' | 'discNumber' | 'comments'>
+  >;
   metadataLoaded?: boolean;
   aiTags?: MusicAiTag[];
   aiAnalyzedAt?: number;
@@ -875,6 +891,13 @@ function isTrack(value: unknown): value is Track {
     (track.playCount === undefined || typeof track.playCount === 'number') &&
     (track.lastPlayedAt === undefined || typeof track.lastPlayedAt === 'number') &&
     (track.listeningSeconds === undefined || typeof track.listeningSeconds === 'number') &&
+    (track.dailyListening === undefined ||
+      (typeof track.dailyListening === 'object' &&
+        track.dailyListening !== null &&
+        Object.values(track.dailyListening).every((seconds) => typeof seconds === 'number'))) &&
+    (track.completedCount === undefined || typeof track.completedCount === 'number') &&
+    (track.skippedCount === undefined || typeof track.skippedCount === 'number') &&
+    (track.firstPlayedAt === undefined || typeof track.firstPlayedAt === 'number') &&
     (track.metadata === undefined ||
       (typeof track.metadata === 'object' &&
         track.metadata !== null &&
@@ -884,6 +907,17 @@ function isTrack(value: unknown): value is Track {
     (track.albumArtist === undefined || typeof track.albumArtist === 'string') &&
     (track.composer === undefined || typeof track.composer === 'string') &&
     (track.genre === undefined || typeof track.genre === 'string') &&
+    (track.year === undefined || typeof track.year === 'string') &&
+    (track.bpm === undefined || typeof track.bpm === 'number') &&
+    (track.trackNumber === undefined || typeof track.trackNumber === 'number') &&
+    (track.discNumber === undefined || typeof track.discNumber === 'number') &&
+    (track.comments === undefined || typeof track.comments === 'string') &&
+    (track.metadataOverrides === undefined ||
+      (typeof track.metadataOverrides === 'object' &&
+        track.metadataOverrides !== null &&
+        Object.values(track.metadataOverrides).every(
+          (value) => typeof value === 'string' || typeof value === 'number',
+        ))) &&
     (track.metadataLoaded === undefined || typeof track.metadataLoaded === 'boolean') &&
     (track.aiTags === undefined ||
       (Array.isArray(track.aiTags) &&
@@ -1503,6 +1537,7 @@ function MusicPlayer() {
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [playbackQueue, setPlaybackQueue] = useState<Track[]>([]);
   const playbackQueueRef = useRef<Track[]>([]);
+  const restoredPositionRef = useRef<number | null>(null);
   const [playerVolume, setPlayerVolume] = useState(1);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [trackOptionsTrack, setTrackOptionsTrack] = useState<Track | null>(null);
@@ -1539,6 +1574,7 @@ function MusicPlayer() {
   } | null>(null);
   const [dropFolderScanRequest, setDropFolderScanRequest] = useState(0);
   const [isPlayerOpen, setIsPlayerOpen] = useState(false);
+  const [reduceMotion, setReduceMotion] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isAddingQueueTracks, setIsAddingQueueTracks] = useState(false);
@@ -1546,6 +1582,7 @@ function MusicPlayer() {
   const [isEqualizerOpen, setIsEqualizerOpen] = useState(false);
   const [isPlaylistEditorOpen, setIsPlaylistEditorOpen] = useState(false);
   const [isMetadataEditorOpen, setIsMetadataEditorOpen] = useState(false);
+  const [duplicateReviewGroups, setDuplicateReviewGroups] = useState<Track[][]>([]);
   const [metadataEditorTrack, setMetadataEditorTrack] = useState<Track | null>(null);
   const [metadataEditorFields, setMetadataEditorFields] = useState({
     title: '',
@@ -1554,6 +1591,11 @@ function MusicPlayer() {
     albumArtist: '',
     composer: '',
     genre: '',
+    year: '',
+    bpm: '',
+    trackNumber: '',
+    discNumber: '',
+    comments: '',
   });
   const [equalizerSettings, setEqualizerSettings] =
     useState<EqualizerSettings>(DEFAULT_EQUALIZER);
@@ -1569,6 +1611,8 @@ function MusicPlayer() {
   const [crossfadeSeconds, setCrossfadeSeconds] = useState(0);
   const [playerTheme, setPlayerTheme] = useState<'lime' | 'violet' | 'sunset' | 'ocean'>('lime');
   const [audioRouteName, setAudioRouteName] = useState('System default');
+  const [audioRoutePreference, setAudioRoutePreference] =
+    useState<'systemDefault' | 'speaker' | 'earpiece'>('systemDefault');
   const [notice, setNotice] = useState('');
   const tracksRef = useRef<Track[]>([]);
   const [queueRowOffsets, setQueueRowOffsets] = useState(
@@ -1599,6 +1643,45 @@ function MusicPlayer() {
       UIManager.setLayoutAnimationEnabledExperimental?.(true);
     }
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((enabled) => {
+        if (active) setReduceMotion(enabled);
+      })
+      .catch(() => undefined);
+    const subscription = AccessibilityInfo.addEventListener(
+      'reduceMotionChanged',
+      (enabled) => {
+        if (active) setReduceMotion(enabled);
+      },
+    );
+    return () => {
+      active = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    void AsyncStorage.setItem(AUDIO_ROUTE_KEY, audioRoutePreference).catch(
+      (error: unknown) => setNotice(`Could not save audio route preference: ${errorMessage(error)}`),
+    );
+    void AudioManager.setCommunicationDevice(audioRoutePreference)
+      .then(() => {
+        setNotice(
+          audioRoutePreference === 'speaker'
+            ? 'Audio output preference set to speaker.'
+            : audioRoutePreference === 'earpiece'
+              ? 'Audio output preference set to earpiece.'
+              : 'Audio output preference set to system default.',
+        );
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not change audio route: ${errorMessage(error)}`);
+      });
+  }, [audioRoutePreference]);
 
   useEffect(() => {
     tracksRef.current = tracks;
@@ -1693,6 +1776,14 @@ function MusicPlayer() {
         setIsSleepTimerOpen(false);
         return true;
       }
+      if (duplicateReviewGroups.length > 0) {
+        setDuplicateReviewGroups([]);
+        return true;
+      }
+      if (isMetadataEditorOpen) {
+        setIsMetadataEditorOpen(false);
+        return true;
+      }
       if (trackOptionsTrack) {
         setTrackOptionsTrack(null);
         return true;
@@ -1745,7 +1836,9 @@ function MusicPlayer() {
     return () => subscription.remove();
   }, [
     browseMode,
+    duplicateReviewGroups,
     detailsTrack,
+    isMetadataEditorOpen,
     isSleepTimerOpen,
     isEqualizerOpen,
     isBrowseMenuOpen,
@@ -1758,6 +1851,19 @@ function MusicPlayer() {
     selectedPlaylistId,
     trackOptionsTrack,
   ]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    void AsyncStorage.getItem(AUDIO_ROUTE_KEY)
+      .then((saved) => {
+        if (saved === 'speaker' || saved === 'earpiece' || saved === 'systemDefault') {
+          setAudioRoutePreference(saved);
+        }
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not restore audio route preference: ${errorMessage(error)}`);
+      });
+  }, []);
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
@@ -1846,9 +1952,18 @@ function MusicPlayer() {
     void updateLibrary((currentTracks) =>
       currentTracks.map((track) => {
         const pending = pendingEntries.find(([trackId]) => trackId === track.id)?.[1] ?? 0;
-        return pending > 0
-          ? { ...track, listeningSeconds: (track.listeningSeconds ?? 0) + pending }
-          : track;
+        if (pending <= 0) return track;
+        const date = new Date();
+        const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+        const dailyListening = {
+          ...(track.dailyListening ?? {}),
+          [day]: ((track.dailyListening ?? {})[day] ?? 0) + pending,
+        };
+        return {
+          ...track,
+          listeningSeconds: (track.listeningSeconds ?? 0) + pending,
+          dailyListening,
+        };
       }),
     ).catch((error: unknown) => {
       setNotice(`Could not save listening statistics: ${errorMessage(error)}`);
@@ -2510,11 +2625,21 @@ function MusicPlayer() {
           if (Platform.OS === 'web') {
             try {
               await reconcileWebAudioLibrary(validTracks.map((track) => track.id));
+              const estimate = await getWebStorageEstimate();
+              if (estimate.quota > 0 && estimate.usage / estimate.quota > 0.9) {
+                setNotice('Browser music storage is nearly full. Remove unused songs or free browser storage.');
+              }
             } catch (error) {
               setNotice(`Could not reconcile browser music storage: ${errorMessage(error)}`);
             }
           }
           setTracks(retainedTracks);
+          const retainedIds = new Set(retainedTracks.map((track) => track.id));
+          const reconciledQueue = playbackQueueRef.current.filter((track) =>
+            retainedIds.has(track.id) && track.unavailable !== true,
+          );
+          playbackQueueRef.current = reconciledQueue;
+          setPlaybackQueue(reconciledQueue);
           const libraryChanged = migratedTracks.some(
             (track) => {
               const savedTrack = parsed.find(
@@ -2770,7 +2895,7 @@ function MusicPlayer() {
   }, [playbackSpeed, currentTrack?.id]);
 
   const setPlaybackQueueSynced = useCallback((queue: Track[]) => {
-    const availableQueue = queue.filter((track) => track.unavailable !== true);
+    const availableQueue = reviewHelpers.filterAvailableTracks(queue) as Track[];
     playbackQueueRef.current = availableQueue;
     setPlaybackQueue(availableQueue);
   }, []);
@@ -2796,7 +2921,25 @@ function MusicPlayer() {
           const savedTrack = tracksRef.current.find(
             (track) => track.id === session.currentTrackId && track.unavailable !== true,
           );
-          if (savedTrack) setCurrentTrack(savedTrack);
+          if (savedTrack) {
+            currentTrackIdRef.current = savedTrack.id;
+            lastRecordedPlayTrackRef.current = null;
+            listeningTrackRef.current = null;
+            lastListeningPositionRef.current = 0;
+            lastListeningWallTimeRef.current = 0;
+            crossfadeTriggeredRef.current = false;
+            crossfadeIncomingRef.current = false;
+            setActiveAudioSlot('a');
+            setCurrentTrack(savedTrack);
+            if (typeof session.position === 'number' && Number.isFinite(session.position)) {
+              restoredPositionRef.current = Math.max(0, session.position);
+              setPlayback((status) => ({
+                ...status,
+                currentTime: restoredPositionRef.current ?? 0,
+                playing: false,
+              }));
+            }
+          }
         }
         if (typeof session.shuffle === 'boolean') setIsShuffling(session.shuffle);
         if (typeof session.repeat === 'boolean') setIsRepeating(session.repeat);
@@ -2917,6 +3060,11 @@ function MusicPlayer() {
     const reordered = [...queue];
     const [movedTrack] = reordered.splice(sourceIndex, 1);
     reordered.splice(boundedTarget, 0, movedTrack);
+    if (reduceMotion) {
+      playbackQueueRef.current = reordered;
+      setPlaybackQueue(reordered);
+      return;
+    }
     if (Platform.OS === 'web') {
       const nextOffsets = new Map(queueRowOffsets);
       const activeAnimations: Animated.CompositeAnimation[] = [];
@@ -2948,7 +3096,7 @@ function MusicPlayer() {
     }
     playbackQueueRef.current = reordered;
     setPlaybackQueue(reordered);
-  }, [queueRowOffsets]);
+  }, [queueRowOffsets, reduceMotion]);
 
   const removeQueueTrack = (track: Track, index: number) => {
     const updatedQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
@@ -3024,6 +3172,18 @@ function MusicPlayer() {
     }
     const nextIndex = currentIndex + direction;
     if (nextIndex < 0 || nextIndex >= queue.length) return;
+    if (currentTrack && !isRepeating && !isRepeatAll) {
+      const now = epochTime();
+      void updateLibrary((currentTracks) =>
+        currentTracks.map((track) =>
+          track.id === currentTrack.id
+            ? { ...track, skippedCount: (track.skippedCount ?? 0) + 1, lastPlayedAt: now }
+            : track,
+        ),
+      ).catch((error: unknown) => {
+        setNotice(`Could not save skip statistics: ${errorMessage(error)}`);
+      });
+    }
     playTrack(queue[nextIndex]);
   };
   const togglePlayback = () => {
@@ -3136,15 +3296,21 @@ function MusicPlayer() {
           const secondsToPersist = Math.floor(pendingSeconds);
           pendingListeningSecondsRef.current.set(trackId, pendingSeconds - secondsToPersist);
           void updateLibrary((currentTracks) =>
-            currentTracks.map((track) =>
-              track.id === trackId
-                ? {
-                    ...track,
-                    duration: status.duration,
-                    listeningSeconds: (track.listeningSeconds ?? 0) + secondsToPersist,
-                  }
-                : track,
-            ),
+            currentTracks.map((track) => {
+              if (track.id !== trackId) return track;
+              const date = new Date();
+              const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+              const dailyListening = {
+                ...(track.dailyListening ?? {}),
+                [day]: ((track.dailyListening ?? {})[day] ?? 0) + secondsToPersist,
+              };
+              return {
+                ...track,
+                duration: status.duration,
+                listeningSeconds: (track.listeningSeconds ?? 0) + secondsToPersist,
+                dailyListening,
+              };
+            }),
           ).catch((error: unknown) => {
             setNotice(`Could not save listening statistics: ${errorMessage(error)}`);
           });
@@ -3186,14 +3352,14 @@ function MusicPlayer() {
           const durationMs = crossfadeSeconds * 1000;
           crossfadeIntervalRef.current = setInterval(() => {
             elapsedMs += 100;
-            const ratio = Math.max(0, 1 - elapsedMs / durationMs);
+            const gains = reviewHelpers.crossfadeGains(elapsedMs, durationMs);
             try {
-              audioRef.current?.setVolume(playerVolume * ratio);
+              audioRef.current?.setVolume(playerVolume * gains.outgoing);
               const incomingSlot = activeAudioSlot === 'a'
                 ? audioRefB.current
                 : audioRefA.current;
               incomingSlot?.setVolume(
-                playerVolume * Math.min(1, elapsedMs / durationMs),
+                playerVolume * gains.incoming,
               );
             } catch {
               // Volume fading is best-effort if the platform handle rejects it.
@@ -3248,6 +3414,20 @@ function MusicPlayer() {
     if (!element) {
       setNotice('The audio player did not initialize correctly.');
       return;
+    }
+    if (isActiveSlot && restoredPositionRef.current !== null) {
+      const restoredPosition = restoredPositionRef.current;
+      restoredPositionRef.current = null;
+      try {
+        element.seekToTime(restoredPosition);
+      } catch {
+        // Restored playback position is best-effort.
+      }
+      setPlayback((status) => ({
+        ...status,
+        currentTime: restoredPosition,
+        playing: false,
+      }));
     }
 
     try {
@@ -3381,7 +3561,7 @@ function MusicPlayer() {
     } catch (error) {
       setNotice(`Could not apply the equalizer: ${errorMessage(error)}`);
     }
-  }, [activeAudioSlot, audioContext, equalizerSettings, incomingTrack, playerVolume, playbackSpeed, updateNotification]);
+  }, [activeAudioSlot, audioContext, equalizerSettings, incomingTrack, playerVolume, playbackSpeed, setNotice, updateNotification]);
 
   const onAudioError = (trackId: string, error: Error) => {
     if (currentTrackIdRef.current !== trackId) return;
@@ -3427,6 +3607,7 @@ function MusicPlayer() {
                 ...track,
                 playCount: (track.playCount ?? 0) + 1,
                 lastPlayedAt: Date.now(),
+                firstPlayedAt: track.firstPlayedAt ?? Date.now(),
               }
             : track,
         ),
@@ -3450,6 +3631,20 @@ function MusicPlayer() {
     if (currentTrackIdRef.current !== trackId) return;
     if (isRepeating) return;
     flushPendingListeningSeconds();
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((track) =>
+        track.id === trackId
+          ? {
+              ...track,
+              completedCount: (track.completedCount ?? 0) + 1,
+              lastPlayedAt: Date.now(),
+              firstPlayedAt: track.firstPlayedAt ?? Date.now(),
+            }
+          : track,
+      ),
+    ).catch((error: unknown) => {
+      setNotice(`Could not save completion statistics: ${errorMessage(error)}`);
+    });
     crossfadeTriggeredRef.current = false;
     crossfadeIncomingRef.current = false;
     if (crossfadeIntervalRef.current !== null) {
@@ -3998,12 +4193,28 @@ function MusicPlayer() {
       !dropFolderUri ||
       isLoading
     ) return;
+    let watcher: { remove: () => void } | null = null;
+    try {
+      watcher = new Directory(dropFolderUri).watch(
+        () => {
+          if (!isScanningDropFolder) {
+            setDropFolderScanRequest((request) => request + 1);
+          }
+        },
+        { debounce: 1_500 },
+      );
+    } catch {
+      watcher = null;
+    }
     const interval = setInterval(() => {
       if (!isScanningDropFolder) {
         setDropFolderScanRequest((request) => request + 1);
       }
     }, 5 * 60_000);
-    return () => clearInterval(interval);
+    return () => {
+      clearInterval(interval);
+      watcher?.remove();
+    };
   }, [dropFolderReady, dropFolderUri, isLoading, isScanningDropFolder]);
 
   useEffect(() => {
@@ -4358,6 +4569,30 @@ function MusicPlayer() {
     );
   }, [analyticsRange, tracks]);
 
+  const dailyListeningHistory = useMemo(() => {
+    const buckets = new Map<string, number>();
+    for (const track of analyticsTracks) {
+      for (const [day, seconds] of Object.entries(track.dailyListening ?? {})) {
+        buckets.set(day, (buckets.get(day) ?? 0) + seconds);
+      }
+    }
+    return [...buckets.entries()]
+      .sort(([first], [second]) => first.localeCompare(second))
+      .slice(-30);
+  }, [analyticsTracks]);
+
+  const listeningHistorySummary = useMemo(() => {
+    const now = epochTime();
+    const totals = { week: 0, month: 0 };
+    for (const [day, seconds] of dailyListeningHistory) {
+      const timestamp = Date.parse(`${day}T00:00:00Z`);
+      if (!Number.isFinite(timestamp)) continue;
+      if (timestamp >= now - 7 * 24 * 60 * 60_000) totals.week += seconds;
+      if (timestamp >= now - 30 * 24 * 60 * 60_000) totals.month += seconds;
+    }
+    return totals;
+  }, [dailyListeningHistory]);
+
   const exportAnalytics = async () => {
     const analytics = {
       range: analyticsRange,
@@ -4376,7 +4611,11 @@ function MusicPlayer() {
         album: track.album,
         playCount: track.playCount ?? 0,
         listeningSeconds: track.listeningSeconds ?? 0,
+        dailyListening: track.dailyListening ?? {},
         lastPlayedAt: track.lastPlayedAt,
+        firstPlayedAt: track.firstPlayedAt,
+        completedCount: track.completedCount ?? 0,
+        skippedCount: track.skippedCount ?? 0,
       })),
     };
     const content = JSON.stringify(analytics, null, 2);
@@ -4408,7 +4647,11 @@ function MusicPlayer() {
           ...track,
           playCount: 0,
           listeningSeconds: 0,
+          dailyListening: {},
           lastPlayedAt: undefined,
+          firstPlayedAt: undefined,
+          completedCount: 0,
+          skippedCount: 0,
         })),
       ).then(() => setNotice('Listening analytics reset.'))
         .catch((error: unknown) => {
@@ -4494,6 +4737,8 @@ function MusicPlayer() {
         .filter((line) => line && !line.startsWith('#'));
       const matchedIds: string[] = [];
       const missing: string[] = [];
+      const duplicates: string[] = [];
+      const unsupported: string[] = [];
       for (const entry of entries) {
         const normalizedEntry = entry.toLocaleLowerCase();
         const match = tracks.find((track) =>
@@ -4503,7 +4748,13 @@ function MusicPlayer() {
           track.fileName.toLocaleLowerCase().includes(normalizedEntry.split('/').pop() ?? ''),
         );
         if (match) {
-          if (!matchedIds.includes(match.id)) matchedIds.push(match.id);
+          if (matchedIds.includes(match.id)) {
+            duplicates.push(entry);
+          } else if (match.unavailable === true) {
+            unsupported.push(entry);
+          } else {
+            matchedIds.push(match.id);
+          }
         } else {
           missing.push(entry);
         }
@@ -4531,7 +4782,7 @@ function MusicPlayer() {
         },
       ]);
       setNotice(
-        `Imported ${matchedIds.length} track${matchedIds.length === 1 ? '' : 's'}${missing.length ? `; ${missing.length} missing` : ''}.`,
+        `Imported ${matchedIds.length} track${matchedIds.length === 1 ? '' : 's'}${missing.length ? `; ${missing.length} missing` : ''}${duplicates.length ? `; ${duplicates.length} duplicate` : ''}${unsupported.length ? `; ${unsupported.length} unavailable/unsupported` : ''}.`,
       );
     } catch (error) {
       setNotice(`Could not import playlist: ${errorMessage(error)}`);
@@ -4553,61 +4804,65 @@ function MusicPlayer() {
     return [...groups.values()].filter((group) => group.length > 1);
   };
 
-  const mergeDuplicateTracks = async () => {
+  const openDuplicateReview = () => {
     const groups = findDuplicateGroups();
     if (groups.length === 0) {
       setNotice('No duplicate tracks found.');
       return;
     }
-    const keeperByDuplicateId = new Map<string, string>();
-    const removeIds = new Set<string>();
-    for (const group of groups) {
-      const keeper = group.slice().sort((first, second) =>
-        (second.playCount ?? 0) - (first.playCount ?? 0) ||
-        (second.listeningSeconds ?? 0) - (first.listeningSeconds ?? 0),
-      )[0];
-      for (const track of group) {
-        if (track.id === keeper.id) continue;
-        keeperByDuplicateId.set(track.id, keeper.id);
-        removeIds.add(track.id);
-      }
-    }
-    try {
+    setDuplicateReviewGroups(groups);
+  };
+
+  const keepDuplicateTrack = (keeper: Track, group: Track[]) => {
+    setDuplicateReviewGroups((groups) =>
+      groups.map((item) =>
+        item === group
+          ? item.map((track) => track)
+          : item,
+      ),
+    );
+    void (async () => {
+      const duplicateIds = new Set(
+        group.filter((track) => track.id !== keeper.id).map((track) => track.id),
+      );
+      if (duplicateIds.size === 0) return;
       await updateLibrary((currentTracks) =>
         currentTracks
           .map((track) => {
-            const duplicateIds = [...keeperByDuplicateId.entries()]
-              .filter(([, keeperId]) => keeperId === track.id)
-              .map(([duplicateId]) => duplicateId);
-            if (duplicateIds.length === 0) return track;
-            const duplicates = currentTracks.filter((item) => duplicateIds.includes(item.id));
+            if (track.id !== keeper.id) return track;
+            const duplicates = currentTracks.filter((item) => duplicateIds.has(item.id));
             return {
               ...track,
               playCount: (track.playCount ?? 0) +
                 duplicates.reduce((total, item) => total + (item.playCount ?? 0), 0),
               listeningSeconds: (track.listeningSeconds ?? 0) +
                 duplicates.reduce((total, item) => total + (item.listeningSeconds ?? 0), 0),
-              lastPlayedAt: Math.max(
-                track.lastPlayedAt ?? 0,
-                ...duplicates.map((item) => item.lastPlayedAt ?? 0),
-              ) || undefined,
+              completedCount: (track.completedCount ?? 0) +
+                duplicates.reduce((total, item) => total + (item.completedCount ?? 0), 0),
+              skippedCount: (track.skippedCount ?? 0) +
+                duplicates.reduce((total, item) => total + (item.skippedCount ?? 0), 0),
             };
           })
-          .filter((track) => !removeIds.has(track.id)),
+          .filter((track) => !duplicateIds.has(track.id)),
       );
       await updatePlaylists((currentPlaylists) =>
         currentPlaylists.map((playlist) => ({
           ...playlist,
           trackIds: [...new Set(
-            playlist.trackIds.map((id) => keeperByDuplicateId.get(id) ?? id),
+            playlist.trackIds.map((id) =>
+              duplicateIds.has(id) ? keeper.id : id,
+            ),
           )],
           updatedAt: Date.now(),
         })),
       );
-      setNotice(`Merged ${removeIds.size} duplicate track${removeIds.size === 1 ? '' : 's'}.`);
-    } catch (error) {
-      setNotice(`Could not merge duplicates: ${errorMessage(error)}`);
-    }
+      setDuplicateReviewGroups((groups) =>
+        groups.filter((item) => item !== group),
+      );
+      setNotice(`Kept “${keeper.title}” and removed duplicate entries.`);
+    })().catch((error: unknown) => {
+      setNotice(`Could not resolve duplicate group: ${errorMessage(error)}`);
+    });
   };
 
   const openMetadataEditor = (track: Track) => {
@@ -4619,6 +4874,11 @@ function MusicPlayer() {
       albumArtist: track.albumArtist ?? '',
       composer: track.composer ?? '',
       genre: track.genre ?? '',
+      year: track.year ?? '',
+      bpm: track.bpm?.toString() ?? '',
+      trackNumber: track.trackNumber?.toString() ?? '',
+      discNumber: track.discNumber?.toString() ?? '',
+      comments: track.comments ?? '',
     });
     setIsMetadataEditorOpen(true);
   };
@@ -4629,6 +4889,30 @@ function MusicPlayer() {
     const artist = metadataEditorFields.artist.trim();
     if (!title || !artist) {
       setNotice('Track title and artist are required.');
+      return;
+    }
+    const year = metadataEditorFields.year.trim();
+    if (year && !/^(19|20)\d{2}$/.test(year)) {
+      setNotice('Year must be a four-digit year from 1900 onward.');
+      return;
+    }
+    const numericField = (value: string, label: string, max: number) => {
+      if (!value) return undefined;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > max) {
+        throw new Error(`${label} must be a whole number from 1 to ${max}.`);
+      }
+      return parsed;
+    };
+    let bpm: number | undefined;
+    let trackNumber: number | undefined;
+    let discNumber: number | undefined;
+    try {
+      bpm = numericField(metadataEditorFields.bpm, 'BPM', 300);
+      trackNumber = numericField(metadataEditorFields.trackNumber, 'Track number', 999);
+      discNumber = numericField(metadataEditorFields.discNumber, 'Disc number', 99);
+    } catch (error) {
+      setNotice(errorMessage(error));
       return;
     }
     try {
@@ -4643,6 +4927,24 @@ function MusicPlayer() {
                 albumArtist: metadataEditorFields.albumArtist.trim() || undefined,
                 composer: metadataEditorFields.composer.trim() || undefined,
                 genre: metadataEditorFields.genre.trim() || undefined,
+                year: year || undefined,
+                bpm,
+                trackNumber,
+                discNumber,
+                comments: metadataEditorFields.comments.trim() || undefined,
+                metadataOverrides: {
+                  title,
+                  artist,
+                  album: metadataEditorFields.album.trim() || undefined,
+                  albumArtist: metadataEditorFields.albumArtist.trim() || undefined,
+                  composer: metadataEditorFields.composer.trim() || undefined,
+                  genre: metadataEditorFields.genre.trim() || undefined,
+                  year: year || undefined,
+                  bpm,
+                  trackNumber,
+                  discNumber,
+                  comments: metadataEditorFields.comments.trim() || undefined,
+                },
                 metadataLoaded: true,
                 metadataVersion: TRACK_METADATA_VERSION,
               }
@@ -5187,7 +5489,12 @@ function MusicPlayer() {
 
       {notice.length > 0 && (
         <GlassSurface light={isLightTheme} contentStyle={styles.notice} intensity={28} style={styles.noticeGlass}>
-          <Pressable onPress={() => setNotice('')} style={styles.noticeContent}>
+          <Pressable
+            accessibilityRole="alert"
+            accessibilityLabel={notice}
+            onPress={() => setNotice('')}
+            style={styles.noticeContent}
+          >
             <Text style={styles.noticeText}>{notice}</Text>
             <Text style={styles.noticeClose}>×</Text>
           </Pressable>
@@ -5416,11 +5723,51 @@ function MusicPlayer() {
                   </View>
                 </View>
               )}
+              {Platform.OS === 'android' && (
+                <ScrollView
+                  accessibilityLabel="Android audio route"
+                  contentContainerStyle={styles.filterChips}
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                >
+                  {([
+                    ['systemDefault', 'System default'],
+                    ['speaker', 'Speaker'],
+                    ['earpiece', 'Earpiece'],
+                  ] as const).map(([route, label]) => (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: audioRoutePreference === route }}
+                      key={route}
+                      onPress={() => setAudioRoutePreference(route)}
+                      style={[
+                        styles.filterChip,
+                        audioRoutePreference === route && styles.filterChipSelected,
+                      ]}
+                    >
+                      <Text style={[
+                        styles.filterChipText,
+                        audioRoutePreference === route && styles.filterChipTextSelected,
+                      ]}>
+                        {label}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </ScrollView>
+              )}
               <View style={styles.settingRow}>
                 <View style={styles.settingCopy}>
                   <Text style={styles.settingTitle}>Listening stats</Text>
                   <Text style={styles.settingDescription}>
                     {formatTime(analyticsTracks.reduce((total, track) => total + (track.listeningSeconds ?? 0), 0)).replace(/^/, '')} listened · {analyticsTracks.reduce((total, track) => total + (track.playCount ?? 0), 0)} plays
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Listening history</Text>
+                  <Text style={styles.settingDescription}>
+                    7 days: {formatTime(listeningHistorySummary.week)} · 30 days: {formatTime(listeningHistorySummary.month)}
                   </Text>
                 </View>
               </View>
@@ -5462,6 +5809,51 @@ function MusicPlayer() {
                       <Text style={styles.settingTitle}>Top track</Text>
                       <Text numberOfLines={2} style={styles.settingDescription}>
                         {topTrack.title} · {topTrack.playCount ?? 0} plays · {formatTime(topTrack.listeningSeconds ?? 0)}
+                      </Text>
+                    </View>
+                  </View>
+                ) : null;
+              })()}
+              {(() => {
+                const completed = analyticsTracks.reduce(
+                  (total, track) => total + (track.completedCount ?? 0),
+                  0,
+                );
+                const skipped = analyticsTracks.reduce(
+                  (total, track) => total + (track.skippedCount ?? 0),
+                  0,
+                );
+                const completionRate = reviewHelpers.completionRate(completed, skipped);
+                return (
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingCopy}>
+                      <Text style={styles.settingTitle}>Completion / skips</Text>
+                      <Text style={styles.settingDescription}>
+                        {completed} completed · {skipped} skipped · {completionRate}% completion
+                      </Text>
+                    </View>
+                  </View>
+                );
+              })()}
+              {(() => {
+                const albumTotals = new Map<string, { plays: number; seconds: number }>();
+                for (const track of analyticsTracks) {
+                  const album = track.album?.trim() || 'Unknown album';
+                  const totals = albumTotals.get(album) ?? { plays: 0, seconds: 0 };
+                  totals.plays += track.playCount ?? 0;
+                  totals.seconds += track.listeningSeconds ?? 0;
+                  albumTotals.set(album, totals);
+                }
+                const topAlbum = [...albumTotals.entries()].sort((first, second) =>
+                  second[1].seconds - first[1].seconds ||
+                  second[1].plays - first[1].plays,
+                )[0];
+                return topAlbum ? (
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingCopy}>
+                      <Text style={styles.settingTitle}>Top album</Text>
+                      <Text numberOfLines={2} style={styles.settingDescription}>
+                        {topAlbum[0]} · {topAlbum[1].plays} plays · {formatTime(topAlbum[1].seconds)}
                       </Text>
                     </View>
                   </View>
@@ -5532,12 +5924,19 @@ function MusicPlayer() {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel={`Merge ${findDuplicateGroups().length} duplicate groups`}
-                onPress={() => void mergeDuplicateTracks()}
+                accessibilityLabel={`Review ${findDuplicateGroups().length} duplicate groups`}
+                onPress={() => {
+                  const groups = findDuplicateGroups();
+                  if (groups.length === 0) {
+                    setNotice('No duplicate tracks found.');
+                    return;
+                  }
+                  openDuplicateReview();
+                }}
                 style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
               >
                 <Text style={styles.addMenuOptionText}>
-                  Merge duplicates ({findDuplicateGroups().length} groups)
+                  Review duplicates ({findDuplicateGroups().length} groups)
                 </Text>
               </Pressable>
               {Platform.OS === 'web' ? (
@@ -6364,6 +6763,61 @@ function MusicPlayer() {
       </Modal>
       <Modal
         animationType="slide"
+        onRequestClose={() => setDuplicateReviewGroups([])}
+        transparent
+        visible={duplicateReviewGroups.length > 0}
+      >
+        <View style={styles.detailsBackdrop}>
+          <Pressable
+            accessible={false}
+            onPress={() => setDuplicateReviewGroups([])}
+            style={StyleSheet.absoluteFill}
+          />
+          <SafeAreaView style={[styles.detailsSheet, styles.queueSheet]}>
+            <View style={styles.detailsHeader}>
+              <View style={styles.detailsHeading}>
+                <Text style={styles.eyebrow}>DUPLICATE REVIEW</Text>
+                <Text style={styles.detailsTitle}>
+                  {duplicateReviewGroups.length} groups
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close duplicate review"
+                onPress={() => setDuplicateReviewGroups([])}
+              >
+                <Text style={styles.detailsClose}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView contentContainerStyle={styles.queueList}>
+              {duplicateReviewGroups.map((group) => (
+                <View key={group.map((track) => track.id).join('|')} style={styles.trackCard}>
+                  {group.map((track) => (
+                    <View key={track.id} style={styles.trackRow}>
+                      <View style={styles.trackInfo}>
+                        <Text numberOfLines={1} style={styles.trackTitle}>{track.title}</Text>
+                        <Text numberOfLines={1} style={styles.trackArtist}>
+                          {track.artist} · {track.playCount ?? 0} plays
+                        </Text>
+                      </View>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Keep ${track.title}`}
+                        onPress={() => keepDuplicateTrack(track, group)}
+                        style={styles.trackOption}
+                      >
+                        <Text style={styles.trackOptionText}>KEEP</Text>
+                      </Pressable>
+                    </View>
+                  ))}
+                </View>
+              ))}
+            </ScrollView>
+          </SafeAreaView>
+        </View>
+      </Modal>
+      <Modal
+        animationType="slide"
         onRequestClose={() => setIsQueueOpen(false)}
         transparent
         visible={isQueueOpen}
@@ -6386,6 +6840,33 @@ function MusicPlayer() {
                 )}
               </View>
               <View style={styles.queueHeaderActions}>
+                {!isAddingQueueTracks && playbackQueue.length > 0 && (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Clear playback queue"
+                    onPress={() => {
+                      const clearQueue = () => {
+                        setPlaybackQueueSynced([]);
+                        setNotice('Playback queue cleared.');
+                      };
+                      if (Platform.OS === 'web') {
+                        if (globalThis.confirm('Clear the playback queue?')) clearQueue();
+                      } else {
+                        Alert.alert(
+                          'Clear playback queue?',
+                          'This removes queue entries only. Your library and playlists will remain unchanged.',
+                          [
+                            { text: 'Cancel', style: 'cancel' },
+                            { text: 'Clear', style: 'destructive', onPress: clearQueue },
+                          ],
+                        );
+                      }
+                    }}
+                    style={styles.queueAddButton}
+                  >
+                    <Text style={styles.queueAddButtonText}>CLEAR</Text>
+                  </Pressable>
+                )}
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={isAddingQueueTracks ? 'Back to queue' : 'Add songs to queue'}
@@ -6853,11 +7334,28 @@ function MusicPlayer() {
                 ['albumArtist', 'Album artist'],
                 ['composer', 'Composer'],
                 ['genre', 'Genre'],
+                ['year', 'Year'],
+                ['bpm', 'BPM'],
+                ['trackNumber', 'Track number'],
+                ['discNumber', 'Disc number'],
+                ['comments', 'Comments'],
               ] as const).map(([field, label]) => (
                 <TextInput
                   accessibilityLabel={label}
                   key={field}
-                  maxLength={field === 'title' || field === 'artist' ? 120 : 180}
+                  keyboardType={
+                    field === 'year' || field === 'bpm' ||
+                    field === 'trackNumber' || field === 'discNumber'
+                      ? 'number-pad'
+                      : 'default'
+                  }
+                  maxLength={
+                    field === 'title' || field === 'artist'
+                      ? 120
+                      : field === 'comments'
+                        ? 500
+                        : 180
+                  }
                   onChangeText={(value) =>
                     setMetadataEditorFields((current) => ({ ...current, [field]: value }))
                   }
@@ -6869,7 +7367,7 @@ function MusicPlayer() {
                 />
               ))}
               <Text style={styles.settingsNote}>
-                Changes are library-only and do not rewrite the source audio file.
+                Changes are library-only overrides. Source embedded tags are preserved and are not rewritten by this app.
               </Text>
               <View style={styles.playlistEditorActions}>
                 <Pressable
