@@ -93,7 +93,11 @@ const PLAYLISTS_KEY = 'soundroom.playlists.v1';
 const EQUALIZER_KEY = 'soundroom.equalizer.v1';
 const THEME_KEY = 'soundroom.theme.v1';
 const PLAYBACK_SETTINGS_KEY = 'soundroom.playback-settings.v1';
+const REPEAT_MODE_KEY = 'soundroom.repeat-mode.v1';
+const SLEEP_TIMER_KEY = 'soundroom.sleep-timer.v1';
 const PLAYER_THEME_KEY = 'soundroom.player-theme.v1';
+const PLAYBACK_SESSION_KEY = 'soundroom.playback-session.v1';
+const PLAYBACK_SPEED_KEY = 'soundroom.playback-speed.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
 const TRACK_METADATA_VERSION = 5;
@@ -122,6 +126,7 @@ type Track = {
   uri: string;
   sourceUri?: string;
   unavailable?: boolean;
+  unavailableReason?: 'missing' | 'permission' | 'unsupported';
   duration?: number;
   lyrics?: string;
   playCount?: number;
@@ -838,6 +843,17 @@ const METADATA_COLLATOR = new Intl.Collator(undefined, {
   sensitivity: 'base',
 });
 
+function monotonicWallTime() {
+  if (typeof globalThis.performance?.now === 'function') {
+    return globalThis.performance.now();
+  }
+  return Date.now();
+}
+
+function epochTime() {
+  return Date.now();
+}
+
 function isTrack(value: unknown): value is Track {
   if (typeof value !== 'object' || value === null) return false;
   const track = value as Partial<Track>;
@@ -848,6 +864,10 @@ function isTrack(value: unknown): value is Track {
     typeof track.title === 'string' &&
     typeof track.artist === 'string' &&
     (track.unavailable === undefined || typeof track.unavailable === 'boolean') &&
+    (track.unavailableReason === undefined ||
+      track.unavailableReason === 'missing' ||
+      track.unavailableReason === 'permission' ||
+      track.unavailableReason === 'unsupported') &&
     (track.artworkUri === undefined || typeof track.artworkUri === 'string') &&
     (track.customArtworkUri === undefined || typeof track.customArtworkUri === 'string') &&
     (track.duration === undefined || typeof track.duration === 'number') &&
@@ -1461,6 +1481,11 @@ function MusicPlayer() {
     Platform.OS === 'web' ? null : new AudioContext({ latencyHint: 'playback' }),
   );
   const audioRef = useRef<AudioTagHandle>(null);
+  const audioRefA = useRef<AudioTagHandle>(null);
+  const audioRefB = useRef<AudioTagHandle>(null);
+  const [activeAudioSlot, setActiveAudioSlot] = useState<'a' | 'b'>('a');
+  const [incomingTrack, setIncomingTrack] = useState<Track | null>(null);
+  const interruptedPlaybackRef = useRef(false);
   const currentTrackIdRef = useRef<string | null>(null);
   const volumeChangeVersion = useRef(0);
   const aiAnalysisEffectRunRef = useRef(0);
@@ -1470,13 +1495,16 @@ function MusicPlayer() {
   const libraryBlurTarget = useRef<ComponentRef<typeof View> | null>(null);
   const equalizerSource = useRef<MediaElementAudioSourceNode | null>(null);
   const equalizerFilters = useRef<BiquadFilterNode[]>([]);
+  const incomingEqualizerSource = useRef<MediaElementAudioSourceNode | null>(null);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
   const playlistsRef = useRef<Playlist[]>([]);
   const [playlistsReady, setPlaylistsReady] = useState(false);
   const [currentTrack, setCurrentTrack] = useState<Track | null>(null);
   const [playbackQueue, setPlaybackQueue] = useState<Track[]>([]);
+  const playbackQueueRef = useRef<Track[]>([]);
   const [playerVolume, setPlayerVolume] = useState(1);
+  const [playbackSpeed, setPlaybackSpeed] = useState(1);
   const [trackOptionsTrack, setTrackOptionsTrack] = useState<Track | null>(null);
   const [detailsTrack, setDetailsTrack] = useState<Track | null>(null);
   const [playlistTrack, setPlaylistTrack] = useState<Track | null>(null);
@@ -1486,9 +1514,10 @@ function MusicPlayer() {
   const [playlistName, setPlaylistName] = useState('');
   const [playlistFormError, setPlaylistFormError] = useState('');
   const [playback, setPlayback] = useState({ currentTime: 0, duration: 0, playing: false });
+  const [analyticsRange, setAnalyticsRange] = useState<'all' | 'month' | 'week'>('all');
   const [search, setSearch] = useState('');
   const [advancedFilter, setAdvancedFilter] = useState<
-    'all' | 'lyrics' | 'favorites' | 'unplayed' | 'ai'
+    'all' | 'lyrics' | 'favorites' | 'unplayed' | 'ai' | 'unavailable'
   >('all');
   const [browseMode, setBrowseMode] = useState<BrowseMode>('songs');
   const [isBrowseMenuOpen, setIsBrowseMenuOpen] = useState(false);
@@ -1516,11 +1545,22 @@ function MusicPlayer() {
   const [draggingQueueTrackId, setDraggingQueueTrackId] = useState<string | null>(null);
   const [isEqualizerOpen, setIsEqualizerOpen] = useState(false);
   const [isPlaylistEditorOpen, setIsPlaylistEditorOpen] = useState(false);
+  const [isMetadataEditorOpen, setIsMetadataEditorOpen] = useState(false);
+  const [metadataEditorTrack, setMetadataEditorTrack] = useState<Track | null>(null);
+  const [metadataEditorFields, setMetadataEditorFields] = useState({
+    title: '',
+    artist: '',
+    album: '',
+    albumArtist: '',
+    composer: '',
+    genre: '',
+  });
   const [equalizerSettings, setEqualizerSettings] =
     useState<EqualizerSettings>(DEFAULT_EQUALIZER);
   const [equalizerLoaded, setEqualizerLoaded] = useState(false);
   const [isShuffling, setIsShuffling] = useState(false);
   const [isRepeating, setIsRepeating] = useState(false);
+  const [isRepeatAll, setIsRepeatAll] = useState(false);
   const [sleepTimerMinutes, setSleepTimerMinutes] = useState(0);
   const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
   const [sleepTimerRemainingMinutes, setSleepTimerRemainingMinutes] = useState(0);
@@ -1528,6 +1568,7 @@ function MusicPlayer() {
   const [gaplessPlayback, setGaplessPlayback] = useState(true);
   const [crossfadeSeconds, setCrossfadeSeconds] = useState(0);
   const [playerTheme, setPlayerTheme] = useState<'lime' | 'violet' | 'sunset' | 'ocean'>('lime');
+  const [audioRouteName, setAudioRouteName] = useState('System default');
   const [notice, setNotice] = useState('');
   const tracksRef = useRef<Track[]>([]);
   const [queueRowOffsets, setQueueRowOffsets] = useState(
@@ -1538,6 +1579,7 @@ function MusicPlayer() {
   const lastRecordedPlayTrackRef = useRef<string | null>(null);
   const listeningTrackRef = useRef<string | null>(null);
   const lastListeningPositionRef = useRef(0);
+  const lastListeningWallTimeRef = useRef(0);
   const pendingListeningSecondsRef = useRef(new Map<string, number>());
   const crossfadeTriggeredRef = useRef(false);
   const crossfadeIncomingRef = useRef(false);
@@ -1561,6 +1603,87 @@ function MusicPlayer() {
   useEffect(() => {
     tracksRef.current = tracks;
   }, [tracks]);
+
+  useEffect(
+    () => () => {
+      if (pendingListeningSecondsRef.current.size === 0) return;
+      const pendingEntries = [...pendingListeningSecondsRef.current.entries()];
+      pendingListeningSecondsRef.current.clear();
+      void withMusicStorageLock(async () => {
+        const saved = await AsyncStorage.getItem(MUSIC_LIBRARY_KEY);
+        const parsed: unknown = saved ? JSON.parse(saved) : [];
+        if (!Array.isArray(parsed) || !parsed.every(isTrack)) return;
+        await AsyncStorage.setItem(
+          MUSIC_LIBRARY_KEY,
+          JSON.stringify(parsed.map((track) =>
+            {
+              const pending = pendingEntries.find(([trackId]) => trackId === track.id)?.[1] ?? 0;
+              const seconds = Math.floor(pending);
+              return seconds > 0
+                ? { ...track, listeningSeconds: (track.listeningSeconds ?? 0) + seconds }
+                : track;
+            },
+          )),
+        );
+      }).catch(() => undefined);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    playbackQueueRef.current = playbackQueue;
+  }, [playbackQueue]);
+
+  useEffect(() => {
+    audioRef.current =
+      activeAudioSlot === 'a' ? audioRefA.current : audioRefB.current;
+  }, [activeAudioSlot, currentTrack?.id, incomingTrack?.id]);
+
+  useEffect(() => {
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    if (!gaplessPlayback && crossfadeSeconds === 0) {
+      timeout = setTimeout(() => setIncomingTrack(null), 0);
+    } else if (isRepeating || isRepeatAll || !currentTrack) {
+      timeout = setTimeout(() => setIncomingTrack(null), 0);
+    } else {
+      const currentIndex = playbackQueueRef.current.findIndex(
+        (track) => track.id === currentTrack.id,
+      );
+      const nextTrack =
+        currentIndex >= 0
+          ? playbackQueueRef.current[currentIndex + 1]
+          : undefined;
+      timeout = setTimeout(
+        () => setIncomingTrack(
+          nextTrack?.unavailable !== true ? nextTrack ?? null : null,
+        ),
+        0,
+      );
+    }
+    return () => {
+      if (timeout !== null) clearTimeout(timeout);
+    };
+  }, [crossfadeSeconds, currentTrack, gaplessPlayback, isRepeatAll, isRepeating, playbackQueue]);
+
+  useEffect(() => {
+    if (isLoading) return;
+    const timeout = setTimeout(() => {
+      void AsyncStorage.setItem(
+        PLAYBACK_SESSION_KEY,
+        JSON.stringify({
+          queueTrackIds: playbackQueueRef.current.map((track) => track.id),
+          currentTrackId: currentTrack?.id ?? null,
+          shuffle: isShuffling,
+          repeat: isRepeating,
+          repeatAll: isRepeatAll,
+          position: playback.currentTime,
+        }),
+      ).catch((error: unknown) => {
+        setNotice(`Could not save playback session: ${errorMessage(error)}`);
+      });
+    }, 500);
+    return () => clearTimeout(timeout);
+  }, [isLoading, currentTrack?.id, isRepeatAll, isShuffling, isRepeating, playback.currentTime, playbackQueue]);
 
   useEffect(() => {
     if (Platform.OS !== 'android') return;
@@ -1638,7 +1761,6 @@ function MusicPlayer() {
 
   useEffect(() => {
     if (Platform.OS === 'web') return;
-
     let active = true;
     const requestVersion = volumeChangeVersion.current;
     const subscription = VolumeManager.addVolumeListener(({ volume, type }) => {
@@ -1713,6 +1835,25 @@ function MusicPlayer() {
     },
     [saveLibrary],
   );
+
+  const flushPendingListeningSeconds = useCallback(() => {
+    if (pendingListeningSecondsRef.current.size === 0) return;
+    const pendingEntries = [...pendingListeningSecondsRef.current.entries()]
+      .map(([trackId, seconds]) => [trackId, Math.floor(seconds)] as const)
+      .filter(([, seconds]) => seconds > 0);
+    if (pendingEntries.length === 0) return;
+    pendingListeningSecondsRef.current.clear();
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((track) => {
+        const pending = pendingEntries.find(([trackId]) => trackId === track.id)?.[1] ?? 0;
+        return pending > 0
+          ? { ...track, listeningSeconds: (track.listeningSeconds ?? 0) + pending }
+          : track;
+      }),
+    ).catch((error: unknown) => {
+      setNotice(`Could not save listening statistics: ${errorMessage(error)}`);
+    });
+  }, [setNotice, updateLibrary]);
 
   const persistImportedTrack = useCallback(
     (track: Track) =>
@@ -1821,8 +1962,9 @@ function MusicPlayer() {
     void Promise.all([
       AsyncStorage.getItem(PLAYBACK_SETTINGS_KEY),
       AsyncStorage.getItem(PLAYER_THEME_KEY),
+      AsyncStorage.getItem(PLAYBACK_SPEED_KEY),
     ])
-      .then(([savedSettings, savedTheme]) => {
+      .then(([savedSettings, savedTheme, savedSpeed]) => {
         if (!active) return;
         if (savedSettings) {
           const parsed: unknown = JSON.parse(savedSettings);
@@ -1839,6 +1981,10 @@ function MusicPlayer() {
         if (savedTheme === 'lime' || savedTheme === 'violet' || savedTheme === 'sunset' || savedTheme === 'ocean') {
           setPlayerTheme(savedTheme);
         }
+        if (savedSpeed) {
+          const parsed = Number(savedSpeed);
+          if ([0.75, 1, 1.25, 1.5, 2].includes(parsed)) setPlaybackSpeed(parsed);
+        }
       })
       .catch((error: unknown) => {
         if (active) setNotice(`Could not load playback preferences: ${errorMessage(error)}`);
@@ -1847,6 +1993,57 @@ function MusicPlayer() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    void AudioManager.getDevicesInfo()
+      .then((devices) => {
+        const outputs = devices.currentOutputs;
+        const names = outputs
+          .map((device) => device.name)
+          .filter((name): name is string => typeof name === 'string' && name.length > 0);
+        if (names.length > 0) setAudioRouteName(names.join(', '));
+      })
+      .catch(() => {
+        setAudioRouteName('System default');
+      });
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+    AudioManager.observeAudioInterruptions(true);
+    const refreshRoute = () => {
+      void AudioManager.getDevicesInfo()
+        .then((devices) => {
+          const names = devices.currentOutputs
+            .map((device) => device.name)
+            .filter((name): name is string => typeof name === 'string' && name.length > 0);
+          setAudioRouteName(names.length > 0 ? names.join(', ') : 'System default');
+        })
+        .catch(() => {
+          setAudioRouteName('System default');
+        });
+    };
+    const routeSubscription = AudioManager.addSystemEventListener('routeChange', refreshRoute);
+    const interruptionSubscription = AudioManager.addSystemEventListener(
+      'interruption',
+      (event) => {
+        if (event.type === 'began') {
+          interruptedPlaybackRef.current = playback.playing;
+          if (playback.playing) audioRef.current?.pause();
+          setNotice('Playback paused for an audio interruption.');
+        } else if (event.type === 'ended' && event.shouldResume && interruptedPlaybackRef.current) {
+          interruptedPlaybackRef.current = false;
+          audioRef.current?.play();
+        }
+      },
+    );
+    return () => {
+      routeSubscription.remove();
+      interruptionSubscription.remove();
+      AudioManager.observeAudioInterruptions(false);
+    };
+  }, [playback.playing]);
 
   useEffect(() => {
     void AsyncStorage.setItem(
@@ -1864,18 +2061,70 @@ function MusicPlayer() {
   }, [playerTheme]);
 
   useEffect(() => {
+    void AsyncStorage.setItem(PLAYBACK_SPEED_KEY, String(playbackSpeed)).catch(
+      (error: unknown) => setNotice(`Could not save playback speed: ${errorMessage(error)}`),
+    );
+  }, [playbackSpeed]);
+
+  useEffect(() => {
+    void AsyncStorage.getItem(REPEAT_MODE_KEY)
+      .then((saved) => {
+        if (saved === 'one') setIsRepeating(true);
+        if (saved === 'all') setIsRepeatAll(true);
+        if (saved === 'true') setIsRepeating(true);
+        if (saved === 'false') {
+          setIsRepeating(false);
+          setIsRepeatAll(false);
+        }
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not load repeat preference: ${errorMessage(error)}`);
+      });
+  }, []);
+
+  useEffect(() => {
+    const repeatMode = isRepeating ? 'one' : isRepeatAll ? 'all' : 'off';
+    void AsyncStorage.setItem(REPEAT_MODE_KEY, repeatMode).catch(
+      (error: unknown) => setNotice(`Could not save repeat preference: ${errorMessage(error)}`),
+    );
+  }, [isRepeatAll, isRepeating]);
+
+  useEffect(() => {
+    void AsyncStorage.getItem(SLEEP_TIMER_KEY)
+      .then((saved) => {
+        if (!saved) return;
+        const parsed: unknown = JSON.parse(saved);
+        if (typeof parsed !== 'number' || !Number.isFinite(parsed)) return;
+        if (parsed <= Date.now()) {
+          void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
+          return;
+        }
+        setSleepTimerEndsAt(parsed);
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not restore sleep timer: ${errorMessage(error)}`);
+      });
+  }, []);
+
+  useEffect(() => {
     if (sleepTimerEndsAt === null) return;
+    void AsyncStorage.setItem(SLEEP_TIMER_KEY, JSON.stringify(sleepTimerEndsAt)).catch(
+      (error: unknown) => setNotice(`Could not save sleep timer: ${errorMessage(error)}`),
+    );
     const remainingTimer = setInterval(() => {
+      const remainingMs = sleepTimerEndsAt - Date.now();
       setSleepTimerRemainingMinutes(
-        Math.max(1, Math.ceil((sleepTimerEndsAt - Date.now()) / 60_000)),
+        remainingMs <= 0 ? 0 : Math.ceil(remainingMs / 60_000),
       );
-    }, 30_000);
+      if (remainingMs <= 0) clearInterval(remainingTimer);
+    }, 1_000);
     const timeout = setTimeout(() => {
       audioRef.current?.pause();
       setPlayback((status) => ({ ...status, playing: false }));
       setSleepTimerEndsAt(null);
       setSleepTimerMinutes(0);
       setSleepTimerRemainingMinutes(0);
+      void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
       void PlaybackNotificationManager.hide().catch(() => undefined);
       setNotice('Sleep timer stopped playback.');
     }, Math.max(0, sleepTimerEndsAt - Date.now()));
@@ -1922,7 +2171,10 @@ function MusicPlayer() {
 
   const visibleTracks = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
-    let playableTracks = tracks.filter((track) => track.unavailable !== true);
+    let playableTracks =
+      advancedFilter === 'unavailable'
+        ? tracks.filter((track) => track.unavailable === true)
+        : tracks.filter((track) => track.unavailable !== true);
     if (advancedFilter === 'lyrics') {
       playableTracks = playableTracks.filter(
         (track) => Boolean(track.lyrics || track.metadata?.Lyrics),
@@ -2070,9 +2322,14 @@ function MusicPlayer() {
   const selectedPlaylist = playlists.find((playlist) => playlist.id === selectedPlaylistId) ?? null;
   const listingPlaylists = browseMode === 'playlists' && selectedPlaylist === null;
   const aiAnalyzedCount = tracks.filter(
-    (track) => track.aiAnalyzedAt !== undefined && !track.aiError,
+    (track) =>
+      track.unavailable !== true &&
+      track.aiAnalyzedAt !== undefined &&
+      !track.aiError,
   ).length;
-  const aiFailedCount = tracks.filter((track) => track.aiError !== undefined).length;
+  const aiFailedCount = tracks.filter(
+    (track) => track.unavailable !== true && track.aiError !== undefined,
+  ).length;
   const visiblePlaylists = useMemo(() => {
     const query = search.trim().toLocaleLowerCase();
     return playlists
@@ -2098,6 +2355,7 @@ function MusicPlayer() {
   const pendingAiTrackIds = tracks
     .filter(
       (track) =>
+        track.unavailable !== true &&
         track.aiAnalysisVersion !== MUSIC_AI_ANALYSIS_VERSION && !track.aiError,
     )
     .map((track) => track.id)
@@ -2186,6 +2444,13 @@ function MusicPlayer() {
             const customArtworkBlob = await loadWebCustomArtwork(track.id);
             customArtworkUri = customArtworkBlob ? makeWebObjectUrl(customArtworkBlob) : undefined;
           }
+          if (
+            Platform.OS !== 'web' &&
+            customArtworkUri &&
+            !new File(customArtworkUri).exists
+          ) {
+            customArtworkUri = undefined;
+          }
           const playableTrack = {
             ...track,
             unavailable: false,
@@ -2232,7 +2497,13 @@ function MusicPlayer() {
         const retainedTracks = validTracks.map((track) => {
           const migratedTrack = migratedTracksById.get(track.id);
           if (migratedTrack) return migratedTrack;
-          return { ...track, unavailable: true };
+          return {
+            ...track,
+            unavailable: true,
+            unavailableReason: track.sourceUri
+              ? ('permission' as const)
+              : ('missing' as const),
+          };
         });
         const unavailableTrackCount = validTracks.length - availableTracks.length;
         if (active) {
@@ -2343,52 +2614,68 @@ function MusicPlayer() {
     if (Platform.OS === 'web') return;
     let active = true;
     const subscription = AppState.addEventListener('change', (state) => {
+      if (state === 'background' || state === 'inactive') {
+        flushPendingListeningSeconds();
+        listeningTrackRef.current = null;
+        lastListeningWallTimeRef.current = 0;
+        return;
+      }
       if (state !== 'active') return;
       setDropFolderScanRequest((request) => request + 1);
-      void (async () => {
-        const [savedLibrary, savedPlaylists] = await Promise.all([
-          AsyncStorage.getItem(MUSIC_LIBRARY_KEY),
-          AsyncStorage.getItem(MUSIC_PLAYLISTS_KEY),
-        ]);
-        const parsedLibrary: unknown = savedLibrary ? JSON.parse(savedLibrary) : [];
-        const parsedPlaylists: unknown = savedPlaylists ? JSON.parse(savedPlaylists) : [];
-        if (!Array.isArray(parsedLibrary) || !parsedLibrary.every(isTrack)) {
-          throw new Error('The saved music library could not be refreshed.');
-        }
-        if (!Array.isArray(parsedPlaylists) || !parsedPlaylists.every(isPlaylist)) {
-          throw new Error('The saved playlists could not be refreshed.');
-        }
-        if (!active) return;
+      void withMusicStorageLock(async () => {
+        try {
+          const [savedLibrary, savedPlaylists] = await Promise.all([
+            AsyncStorage.getItem(MUSIC_LIBRARY_KEY),
+            AsyncStorage.getItem(MUSIC_PLAYLISTS_KEY),
+          ]);
+          let parsedLibrary: unknown = [];
+          let parsedPlaylists: unknown = [];
+          try {
+            parsedLibrary = savedLibrary ? JSON.parse(savedLibrary) : [];
+            parsedPlaylists = savedPlaylists ? JSON.parse(savedPlaylists) : [];
+          } catch {
+            throw new Error('Saved music data is malformed.');
+          }
+          if (!Array.isArray(parsedLibrary) || !parsedLibrary.every(isTrack)) {
+            throw new Error('The saved music library could not be refreshed.');
+          }
+          if (!Array.isArray(parsedPlaylists) || !parsedPlaylists.every(isPlaylist)) {
+            throw new Error('The saved playlists could not be refreshed.');
+          }
+          if (!active) return;
 
-        const savedTracksById = new Map(parsedLibrary.map((track) => [track.id, track]));
-        setTracks((currentTracks) =>
-          currentTracks.map((track) => {
-            const savedTrack = savedTracksById.get(track.id);
-            if (
-              !savedTrack ||
-              savedTrack.aiAnalyzedAt === undefined ||
-              (track.aiAnalyzedAt !== undefined &&
-                track.aiAnalyzedAt >= savedTrack.aiAnalyzedAt &&
-                track.aiAnalysisVersion === savedTrack.aiAnalysisVersion)
-            ) {
-              return track;
-            }
-            const refreshedTrack: Track = {
-              ...track,
-              aiTags: savedTrack.aiTags ?? [],
-              aiAnalyzedAt: savedTrack.aiAnalyzedAt,
-              aiAnalysisVersion: savedTrack.aiAnalysisVersion,
-            };
-            if (savedTrack.aiError) refreshedTrack.aiError = savedTrack.aiError;
-            else delete refreshedTrack.aiError;
-            return refreshedTrack;
-          }),
-        );
-        await updatePlaylists((currentPlaylists) => [
-          ...currentPlaylists.filter((playlist) => !playlist.generatedByAi),
-          ...parsedPlaylists.filter((playlist) => playlist.generatedByAi),
-        ]);
-      })().catch((error: unknown) => {
+          const savedTracksById = new Map(parsedLibrary.map((track) => [track.id, track]));
+          setTracks((currentTracks) =>
+            currentTracks.map((track) => {
+              const savedTrack = savedTracksById.get(track.id);
+              if (
+                !savedTrack ||
+                savedTrack.aiAnalyzedAt === undefined ||
+                (track.aiAnalyzedAt !== undefined &&
+                  track.aiAnalyzedAt >= savedTrack.aiAnalyzedAt &&
+                  track.aiAnalysisVersion === savedTrack.aiAnalysisVersion)
+              ) {
+                return track;
+              }
+              const refreshedTrack: Track = {
+                ...track,
+                aiTags: savedTrack.aiTags ?? [],
+                aiAnalyzedAt: savedTrack.aiAnalyzedAt,
+                aiAnalysisVersion: savedTrack.aiAnalysisVersion,
+              };
+              if (savedTrack.aiError) refreshedTrack.aiError = savedTrack.aiError;
+              else delete refreshedTrack.aiError;
+              return refreshedTrack;
+            }),
+          );
+          await updatePlaylists((currentPlaylists) => [
+            ...currentPlaylists.filter((playlist) => !playlist.generatedByAi),
+            ...parsedPlaylists.filter((playlist) => playlist.generatedByAi),
+          ]);
+        } catch (error) {
+          throw error;
+        }
+      }).catch((error: unknown) => {
         if (active) {
           setNotice(`Could not refresh background music analysis: ${errorMessage(error)}`);
         }
@@ -2398,7 +2685,7 @@ function MusicPlayer() {
       active = false;
       subscription.remove();
     };
-  }, [updatePlaylists]);
+  }, [flushPendingListeningSeconds, updatePlaylists]);
 
   const changeEqualizerSettings = useCallback((settings: EqualizerSettings) => {
     try {
@@ -2474,10 +2761,78 @@ function MusicPlayer() {
     [currentTrack, playback.duration, setNotice],
   );
 
+  useEffect(() => {
+    try {
+      audioRef.current?.setPlaybackRate(playbackSpeed);
+    } catch {
+      // Playback speed is best-effort if the platform handle rejects it.
+    }
+  }, [playbackSpeed, currentTrack?.id]);
+
+  const setPlaybackQueueSynced = useCallback((queue: Track[]) => {
+    const availableQueue = queue.filter((track) => track.unavailable !== true);
+    playbackQueueRef.current = availableQueue;
+    setPlaybackQueue(availableQueue);
+  }, []);
+
+  useEffect(() => {
+    if (isLoading) return;
+    let active = true;
+    void AsyncStorage.getItem(PLAYBACK_SESSION_KEY)
+      .then((saved) => {
+        if (!saved || !active) return;
+        const parsed: unknown = JSON.parse(saved);
+        if (typeof parsed !== 'object' || parsed === null) return;
+        const session = parsed as Record<string, unknown>;
+        if (!Array.isArray(session.queueTrackIds)) return;
+        const restoredQueue = session.queueTrackIds
+          .filter((id): id is string => typeof id === 'string')
+          .map((id) => tracksRef.current.find((track) => track.id === id))
+          .filter((track): track is Track =>
+            track !== undefined && track.unavailable !== true,
+          );
+        if (restoredQueue.length > 0) setPlaybackQueueSynced(restoredQueue);
+        if (typeof session.currentTrackId === 'string') {
+          const savedTrack = tracksRef.current.find(
+            (track) => track.id === session.currentTrackId && track.unavailable !== true,
+          );
+          if (savedTrack) setCurrentTrack(savedTrack);
+        }
+        if (typeof session.shuffle === 'boolean') setIsShuffling(session.shuffle);
+        if (typeof session.repeat === 'boolean') setIsRepeating(session.repeat);
+        if (typeof session.repeatAll === 'boolean') setIsRepeatAll(session.repeatAll);
+      })
+      .catch((error: unknown) => {
+        if (active) setNotice(`Could not restore playback session: ${errorMessage(error)}`);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isLoading, setPlaybackQueueSynced]);
+
   const playTrack = (track: Track, queue?: Track[]) => {
+    if (track.unavailable === true) {
+      setNotice('This track is unavailable. Restore source access or rescan the folder.');
+      return;
+    }
+    flushPendingListeningSeconds();
+    if (crossfadeIntervalRef.current !== null) {
+      clearInterval(crossfadeIntervalRef.current);
+      crossfadeIntervalRef.current = null;
+    }
+    crossfadeTriggeredRef.current = false;
+    crossfadeIncomingRef.current = false;
+    setActiveAudioSlot('a');
+    setIncomingTrack(null);
+    audioRef.current = audioRefA.current;
+    try {
+      audioRef.current?.setVolume(playerVolume);
+    } catch {
+      // Volume restoration is best-effort.
+    }
     if (queue) {
       const availableTracks = queue.filter((item) => item.id !== track.id);
-      setPlaybackQueue(
+      setPlaybackQueueSynced(
         isShuffling
           ? [track, ...shuffleTracks(availableTracks)]
           : queue.some((item) => item.id === track.id)
@@ -2500,6 +2855,8 @@ function MusicPlayer() {
     crossfadeTriggeredRef.current = false;
     listeningTrackRef.current = null;
     lastListeningPositionRef.current = 0;
+    lastListeningWallTimeRef.current = 0;
+    lastListeningWallTimeRef.current = 0;
     setPlayback({ currentTime: 0, duration: 0, playing: false });
     setCurrentTrack(track);
     setNotice('');
@@ -2518,13 +2875,13 @@ function MusicPlayer() {
       const restoredQueue = currentTrack
         ? [currentTrack, ...sortedTracks.filter((track) => track.id !== currentTrack.id)]
         : sortedTracks;
-      setPlaybackQueue(restoredQueue);
+      setPlaybackQueueSynced(restoredQueue);
       return;
     }
 
-    const queue = playbackQueue.length > 0 ? playbackQueue : sortedTracks;
+    const queue = playbackQueueRef.current.length > 0 ? playbackQueueRef.current : sortedTracks;
     const remainingTracks = queue.filter((track) => track.id !== currentTrack?.id);
-    setPlaybackQueue(
+    setPlaybackQueueSynced(
       currentTrack
         ? [currentTrack, ...shuffleTracks(remainingTracks)]
         : shuffleTracks(queue),
@@ -2533,8 +2890,10 @@ function MusicPlayer() {
   };
 
   const addTracksToQueue = (tracksToAdd: Track[], label: string) => {
-    const queuedIds = new Set(playbackQueue.map((track) => track.id));
+    const queue = playbackQueueRef.current;
+    const queuedIds = new Set(queue.map((track) => track.id));
     const additions = tracksToAdd.filter((track) => {
+      if (track.unavailable === true) return false;
       if (queuedIds.has(track.id)) return false;
       queuedIds.add(track.id);
       return true;
@@ -2543,24 +2902,25 @@ function MusicPlayer() {
       setNotice(`${label} is already in the playback queue.`);
       return;
     }
-    setPlaybackQueue([...playbackQueue, ...additions]);
+    setPlaybackQueueSynced([...queue, ...additions]);
     setNotice(
       `${additions.length} ${additions.length === 1 ? 'song' : 'songs'} added to the playback queue.`,
     );
   };
 
   const moveQueueTrack = useCallback((trackId: string, targetIndex: number) => {
-    const sourceIndex = playbackQueue.findIndex((track) => track.id === trackId);
-    if (sourceIndex < 0 || playbackQueue.length < 2) return;
-    const boundedTarget = Math.max(0, Math.min(targetIndex, playbackQueue.length - 1));
+    const queue = playbackQueueRef.current;
+    const sourceIndex = queue.findIndex((track) => track.id === trackId);
+    if (sourceIndex < 0 || queue.length < 2) return;
+    const boundedTarget = Math.max(0, Math.min(targetIndex, queue.length - 1));
     if (sourceIndex === boundedTarget) return;
-    const reordered = [...playbackQueue];
+    const reordered = [...queue];
     const [movedTrack] = reordered.splice(sourceIndex, 1);
     reordered.splice(boundedTarget, 0, movedTrack);
     if (Platform.OS === 'web') {
       const nextOffsets = new Map(queueRowOffsets);
       const activeAnimations: Animated.CompositeAnimation[] = [];
-      playbackQueue.forEach((track, previousIndex) => {
+      queue.forEach((track, previousIndex) => {
         const nextIndex = reordered.findIndex((item) => item.id === track.id);
         if (previousIndex === nextIndex) return;
         const offset = nextOffsets.get(track.id) ?? new Animated.Value(0);
@@ -2586,11 +2946,13 @@ function MusicPlayer() {
         },
       });
     }
+    playbackQueueRef.current = reordered;
     setPlaybackQueue(reordered);
-  }, [playbackQueue, queueRowOffsets]);
+  }, [queueRowOffsets]);
 
   const removeQueueTrack = (track: Track, index: number) => {
-    const updatedQueue = playbackQueue.filter((item) => item.id !== track.id);
+    const updatedQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
+    playbackQueueRef.current = updatedQueue;
     setPlaybackQueue(updatedQueue);
     if (currentTrack?.id !== track.id) return;
 
@@ -2652,16 +3014,17 @@ function MusicPlayer() {
   };
 
   const moveTrack = (direction: 1 | -1) => {
-    if (playbackQueue.length === 0) return;
-    const currentIndex = playbackQueue.findIndex((track) => track.id === currentTrack?.id);
+    const queue = playbackQueueRef.current;
+    if (queue.length === 0) return;
+    const currentIndex = queue.findIndex((track) => track.id === currentTrack?.id);
     if (currentIndex < 0) {
       if (direction < 0) return;
-      playTrack(playbackQueue[0]);
+      playTrack(queue[0]);
       return;
     }
     const nextIndex = currentIndex + direction;
-    if (nextIndex < 0 || nextIndex >= playbackQueue.length) return;
-    playTrack(playbackQueue[nextIndex]);
+    if (nextIndex < 0 || nextIndex >= queue.length) return;
+    playTrack(queue[nextIndex]);
   };
   const togglePlayback = () => {
     if (!currentTrack) {
@@ -2685,6 +3048,7 @@ function MusicPlayer() {
 
   const seekTo = (position: number) => {
     try {
+      flushPendingListeningSeconds();
       audioRef.current?.seekToTime(position);
       updateNotification(playback.playing ? 'playing' : 'paused', position);
     } catch (error) {
@@ -2730,19 +3094,41 @@ function MusicPlayer() {
   ) => {
       if (currentTrackIdRef.current !== trackId) return;
       setPlayback(status);
+      if (!status.playing) {
+        if (crossfadeIntervalRef.current !== null) {
+          clearInterval(crossfadeIntervalRef.current);
+          crossfadeIntervalRef.current = null;
+        }
+        crossfadeTriggeredRef.current = false;
+        crossfadeIncomingRef.current = false;
+        try {
+          audioRef.current?.setVolume(playerVolume);
+        } catch {
+          // Volume restoration is best-effort.
+        }
+      }
       if (status.playing && status.duration > 0) {
         if (listeningTrackRef.current !== trackId) {
           listeningTrackRef.current = trackId;
           lastListeningPositionRef.current = status.currentTime;
+          lastListeningWallTimeRef.current = monotonicWallTime();
         } else {
+          const wallElapsed = (monotonicWallTime() - lastListeningWallTimeRef.current) / 1000;
           const positionElapsed = status.currentTime - lastListeningPositionRef.current;
-          if (positionElapsed > 0 && positionElapsed <= 5) {
+          if (
+            positionElapsed > 0 &&
+            positionElapsed <= 5 &&
+            wallElapsed > 0 &&
+            wallElapsed <= 5
+          ) {
+            const elapsedSeconds = Math.min(positionElapsed, wallElapsed);
             pendingListeningSecondsRef.current.set(
               trackId,
-              (pendingListeningSecondsRef.current.get(trackId) ?? 0) + positionElapsed,
+              (pendingListeningSecondsRef.current.get(trackId) ?? 0) + elapsedSeconds,
             );
           }
           lastListeningPositionRef.current = status.currentTime;
+          lastListeningWallTimeRef.current = monotonicWallTime();
         }
 
         const pendingSeconds = pendingListeningSecondsRef.current.get(trackId) ?? 0;
@@ -2768,9 +3154,31 @@ function MusicPlayer() {
           crossfadeSeconds > 0 &&
           !crossfadeTriggeredRef.current &&
           status.duration - status.currentTime <= crossfadeSeconds &&
-          !isRepeating
+          !isRepeating &&
+          !isRepeatAll
         ) {
+          const currentIndex = playbackQueueRef.current.findIndex(
+            (item) => item.id === trackId,
+          );
+          const nextTrack =
+            currentIndex >= 0
+              ? playbackQueueRef.current[currentIndex + 1]
+              : undefined;
+          if (
+            !nextTrack ||
+            nextTrack.unavailable === true ||
+            currentIndex < 0
+          ) {
+            try {
+              audioRef.current?.setVolume(playerVolume);
+            } catch {
+              // Volume restoration is best-effort.
+            }
+            return;
+          }
+          setIncomingTrack(nextTrack);
           crossfadeTriggeredRef.current = true;
+          crossfadeIncomingRef.current = true;
           if (crossfadeIntervalRef.current !== null) {
             clearInterval(crossfadeIntervalRef.current);
           }
@@ -2781,6 +3189,12 @@ function MusicPlayer() {
             const ratio = Math.max(0, 1 - elapsedMs / durationMs);
             try {
               audioRef.current?.setVolume(playerVolume * ratio);
+              const incomingSlot = activeAudioSlot === 'a'
+                ? audioRefB.current
+                : audioRefA.current;
+              incomingSlot?.setVolume(
+                playerVolume * Math.min(1, elapsedMs / durationMs),
+              );
             } catch {
               // Volume fading is best-effort if the platform handle rejects it.
             }
@@ -2791,31 +3205,46 @@ function MusicPlayer() {
               }
               try {
                 audioRef.current?.setVolume(0);
+                const incomingSlot = activeAudioSlot === 'a'
+                  ? audioRefB.current
+                  : audioRefA.current;
+                incomingSlot?.setVolume(playerVolume);
               } catch {
                 // Volume fading is best-effort if the platform handle rejects it.
               }
-              const currentIndex = playbackQueue.findIndex((item) => item.id === trackId);
-              if (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) {
-                crossfadeIncomingRef.current = true;
-                moveTrack(1);
-              } else {
-                crossfadeIncomingRef.current = false;
-                crossfadeTriggeredRef.current = false;
-                try {
-                  audioRef.current?.setVolume(playerVolume);
-                } catch {
-                  // Volume restore is best-effort if the platform handle rejects it.
-                }
-              }
+              const incomingSlot = activeAudioSlot === 'a' ? 'b' : 'a';
+              const incomingHandle = incomingSlot === 'a' ? audioRefA.current : audioRefB.current;
+              const outgoingHandle = activeAudioSlot === 'a' ? audioRefA.current : audioRefB.current;
+              outgoingHandle?.pause();
+              flushPendingListeningSeconds();
+              crossfadeIncomingRef.current = false;
+              crossfadeTriggeredRef.current = false;
+              listeningTrackRef.current = null;
+              lastListeningPositionRef.current = 0;
+              lastListeningWallTimeRef.current = 0;
+              currentTrackIdRef.current = nextTrack.id;
+              lastRecordedPlayTrackRef.current = null;
+              setActiveAudioSlot(incomingSlot);
+              audioRef.current = incomingHandle;
+              setCurrentTrack(nextTrack);
+              setIncomingTrack(null);
+              setPlayback({ currentTime: 0, duration: 0, playing: true });
+              incomingHandle?.play();
+              updateNotification('playing', 0);
             }
           }, 100);
         }
       }
   };
 
-  const onAudioLoad = useCallback((trackId: string) => {
-    if (currentTrackIdRef.current !== trackId) return;
-    const element = audioRef.current;
+  const onAudioLoad = useCallback((
+    trackId: string,
+    slot: 'a' | 'b',
+  ) => {
+    const isActiveSlot = slot === activeAudioSlot;
+    if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
+    if (!isActiveSlot && incomingTrack?.id !== trackId) return;
+    const element = slot === 'a' ? audioRefA.current : audioRefB.current;
     if (!element) {
       setNotice('The audio player did not initialize correctly.');
       return;
@@ -2823,45 +3252,22 @@ function MusicPlayer() {
 
     try {
       if (Platform.OS === 'web') {
+        element.setPlaybackRate(playbackSpeed);
         element.setVolume(crossfadeIncomingRef.current ? 0 : playerVolume);
-        element.play();
-        if (crossfadeIncomingRef.current) {
-          if (crossfadeIntervalRef.current !== null) {
-            clearInterval(crossfadeIntervalRef.current);
-          }
-          let elapsedMs = 0;
-          const durationMs = crossfadeSeconds * 1000;
-          crossfadeIntervalRef.current = setInterval(() => {
-            elapsedMs += 100;
-            try {
-              element.setVolume(
-                playerVolume * Math.min(1, elapsedMs / Math.max(1, durationMs)),
-              );
-            } catch {
-              // Volume fading is best-effort if the platform handle rejects it.
-            }
-            if (elapsedMs >= durationMs) {
-              if (crossfadeIntervalRef.current !== null) {
-                clearInterval(crossfadeIntervalRef.current);
-                crossfadeIntervalRef.current = null;
-              }
-              crossfadeIncomingRef.current = false;
-              crossfadeTriggeredRef.current = false;
-              try {
-                element.setVolume(crossfadeIncomingRef.current ? 0 : playerVolume);
-              } catch {
-                // Volume restore is best-effort if the platform handle rejects it.
-              }
-            }
-          }, 100);
+        if (isActiveSlot) {
+          element.play();
+        } else if (crossfadeIncomingRef.current) {
+          element.setVolume(0);
+          element.play();
         }
-        updateNotification('playing');
+        if (isActiveSlot) updateNotification('playing');
         return;
       }
       if (!audioContext) {
         throw new Error('The audio processing context is unavailable.');
       }
-      element.setVolume(playerVolume);
+      element.setPlaybackRate(playbackSpeed);
+      element.setVolume(isActiveSlot ? playerVolume : 0);
 
       if (Platform.OS === 'ios') {
         try {
@@ -2880,6 +3286,16 @@ function MusicPlayer() {
       let nextSource: MediaElementAudioSourceNode | null = null;
       const nextFilters: BiquadFilterNode[] = [];
       try {
+        if (!isActiveSlot) {
+          incomingEqualizerSource.current?.disconnect();
+          nextSource = audioContext.createMediaElementSource(element);
+          if (equalizerFilters.current.length > 0) {
+            nextSource.connect(equalizerFilters.current[0]);
+          } else {
+            nextSource.connect(audioContext.destination);
+          }
+          incomingEqualizerSource.current = nextSource;
+        } else {
         equalizerSource.current?.disconnect();
         equalizerFilters.current.forEach((filter) => filter.disconnect());
         nextSource = audioContext.createMediaElementSource(element);
@@ -2899,17 +3315,24 @@ function MusicPlayer() {
         nextFilters[nextFilters.length - 1].connect(audioContext.destination);
         equalizerSource.current = nextSource;
         equalizerFilters.current = nextFilters;
+        }
       } catch (error) {
         nextSource?.disconnect();
         nextFilters.forEach((filter) => filter.disconnect());
-        equalizerSource.current?.disconnect();
-        equalizerFilters.current.forEach((filter) => filter.disconnect());
-        equalizerSource.current = null;
-        equalizerFilters.current = [];
+        if (isActiveSlot) {
+          equalizerSource.current?.disconnect();
+          equalizerFilters.current.forEach((filter) => filter.disconnect());
+          equalizerSource.current = null;
+          equalizerFilters.current = [];
+        } else {
+          incomingEqualizerSource.current?.disconnect();
+          incomingEqualizerSource.current = null;
+        }
         if (nextSource) {
           try {
             nextSource.connect(audioContext.destination);
-            equalizerSource.current = nextSource;
+            if (isActiveSlot) equalizerSource.current = nextSource;
+            else incomingEqualizerSource.current = nextSource;
             setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
           } catch (fallbackError) {
             setNotice(
@@ -2917,13 +3340,13 @@ function MusicPlayer() {
             );
           }
         }
-        if (equalizerSource.current === null) {
-        setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
+        if (isActiveSlot && equalizerSource.current === null) {
+          setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
         }
       }
 
       void (async () => {
-        if (currentTrackIdRef.current !== trackId) return;
+        if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
         if (Platform.OS === 'android' && !notificationPermissionRequested.current) {
           notificationPermissionRequested.current = true;
           try {
@@ -2941,41 +3364,16 @@ function MusicPlayer() {
         }
 
         try {
-          if (currentTrackIdRef.current !== trackId) return;
+          if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
           await audioContext.resume();
-          if (currentTrackIdRef.current !== trackId) return;
-          element.play();
-          if (crossfadeIncomingRef.current) {
-            if (crossfadeIntervalRef.current !== null) {
-              clearInterval(crossfadeIntervalRef.current);
-            }
-            let elapsedMs = 0;
-            const durationMs = crossfadeSeconds * 1000;
-            crossfadeIntervalRef.current = setInterval(() => {
-              elapsedMs += 100;
-              try {
-                element.setVolume(
-                  playerVolume * Math.min(1, elapsedMs / Math.max(1, durationMs)),
-                );
-              } catch {
-                // Volume fading is best-effort if the platform handle rejects it.
-              }
-              if (elapsedMs >= durationMs) {
-                if (crossfadeIntervalRef.current !== null) {
-                  clearInterval(crossfadeIntervalRef.current);
-                  crossfadeIntervalRef.current = null;
-                }
-                crossfadeIncomingRef.current = false;
-                crossfadeTriggeredRef.current = false;
-                try {
-                  element.setVolume(playerVolume);
-                } catch {
-                  // Volume restore is best-effort if the platform handle rejects it.
-                }
-              }
-            }, 100);
+          if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
+          if (isActiveSlot) {
+            element.play();
+          } else if (crossfadeIncomingRef.current) {
+            element.setVolume(0);
+            element.play();
           }
-          updateNotification('playing');
+          if (isActiveSlot) updateNotification('playing');
         } catch (error) {
           setNotice(`Could not start audio playback: ${errorMessage(error)}`);
         }
@@ -2983,11 +3381,35 @@ function MusicPlayer() {
     } catch (error) {
       setNotice(`Could not apply the equalizer: ${errorMessage(error)}`);
     }
-  }, [audioContext, crossfadeSeconds, equalizerSettings, playerVolume, updateNotification]);
+  }, [activeAudioSlot, audioContext, equalizerSettings, incomingTrack, playerVolume, playbackSpeed, updateNotification]);
 
   const onAudioError = (trackId: string, error: Error) => {
     if (currentTrackIdRef.current !== trackId) return;
     setPlayback((status) => ({ ...status, playing: false }));
+    const unavailableTrack = tracksRef.current.find((track) => track.id === trackId);
+    if (unavailableTrack?.unavailable) {
+      const reason =
+        unavailableTrack.unavailableReason === 'permission'
+          ? 'Source folder access was revoked.'
+          : unavailableTrack.unavailableReason === 'unsupported'
+            ? 'Its audio format is unsupported.'
+            : 'The source file is missing or no longer accessible.';
+      setNotice(`Could not play this track: ${reason}`);
+      return;
+    }
+    const unsupported =
+      /unsupported|codec|format|not supported|invalid/i.test(error.message);
+    if (unsupported) {
+      void updateLibrary((currentTracks) =>
+        currentTracks.map((track) =>
+          track.id === trackId
+            ? { ...track, unavailable: true, unavailableReason: 'unsupported' }
+            : track,
+        ),
+      ).catch(() => undefined);
+      setNotice('This track could not be played because its audio format is unsupported.');
+      return;
+    }
     setNotice(
       `Could not play this audio file. Its format may not be supported on this device: ${error.message}`,
     );
@@ -3017,7 +3439,9 @@ function MusicPlayer() {
 
   const onAudioPause = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
+    flushPendingListeningSeconds();
     listeningTrackRef.current = null;
+    lastListeningWallTimeRef.current = 0;
     setPlayback((status) => ({ ...status, playing: false }));
     updateNotification('paused', playback.currentTime);
   };
@@ -3025,6 +3449,7 @@ function MusicPlayer() {
   const onAudioEnded = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
     if (isRepeating) return;
+    flushPendingListeningSeconds();
     crossfadeTriggeredRef.current = false;
     crossfadeIncomingRef.current = false;
     if (crossfadeIntervalRef.current !== null) {
@@ -3039,10 +3464,31 @@ function MusicPlayer() {
       // Volume restore is best-effort.
     }
     setPlayback((status) => ({ ...status, playing: false }));
+    if (gaplessPlayback && incomingTrack && incomingTrack.unavailable !== true) {
+      const incomingSlot = activeAudioSlot === 'a' ? 'b' : 'a';
+      const incomingHandle =
+        incomingSlot === 'a' ? audioRefA.current : audioRefB.current;
+      currentTrackIdRef.current = incomingTrack.id;
+      lastRecordedPlayTrackRef.current = null;
+      setActiveAudioSlot(incomingSlot);
+      audioRef.current = incomingHandle;
+      setCurrentTrack(incomingTrack);
+      setIncomingTrack(null);
+      incomingHandle?.setVolume(playerVolume);
+      incomingHandle?.setPlaybackRate(playbackSpeed);
+      incomingHandle?.play();
+      setPlayback({ currentTime: 0, duration: incomingTrack.duration ?? 0, playing: true });
+      updateNotification('playing', 0);
+      return;
+    }
     const currentIndex = playbackQueue.findIndex((track) => track.id === trackId);
     if (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) {
       moveTrack(1);
     } else {
+      if (isRepeatAll && playbackQueue.length > 0) {
+        playTrack(playbackQueue[0], playbackQueue);
+        return;
+      }
       setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
       void PlaybackNotificationManager.hide().catch((error: unknown) => {
         setNotice(`Could not close playback controls: ${errorMessage(error)}`);
@@ -3546,6 +3992,21 @@ function MusicPlayer() {
   };
 
   useEffect(() => {
+    if (
+      Platform.OS !== 'android' ||
+      !dropFolderReady ||
+      !dropFolderUri ||
+      isLoading
+    ) return;
+    const interval = setInterval(() => {
+      if (!isScanningDropFolder) {
+        setDropFolderScanRequest((request) => request + 1);
+      }
+    }, 5 * 60_000);
+    return () => clearInterval(interval);
+  }, [dropFolderReady, dropFolderUri, isLoading, isScanningDropFolder]);
+
+  useEffect(() => {
     if (Platform.OS === 'web' || isLoading || !dropFolderReady) return;
 
     const isManualScan = dropFolderScanRequest > handledDropFolderScanRequest.current;
@@ -3727,19 +4188,35 @@ function MusicPlayer() {
         const extension = asset.name.split('.').pop()?.replace(/[^a-zA-Z0-9]/g, '') || 'jpg';
         const artworkDirectory = new Directory(Paths.document, ARTWORK_FOLDER);
         artworkDirectory.create({ intermediates: true, idempotent: true });
-        const destination = new File(artworkDirectory, `${track.id}-custom.${extension}`);
-        if (destination.exists) destination.delete();
+        const destination = new File(
+          artworkDirectory,
+          `${track.id}-custom-${Date.now()}.${extension}`,
+        );
         await new File(asset.uri).copy(destination);
+        if (!destination.exists) throw new Error('The artwork file could not be saved.');
         customArtworkUri = destination.uri;
       }
 
-      await updateLibrary((currentTracks) =>
-        currentTracks.map((item) =>
-          item.id === track.id
-            ? { ...item, customArtworkUri }
-            : item,
-        ),
-      );
+      try {
+        await updateLibrary((currentTracks) =>
+          currentTracks.map((item) =>
+            item.id === track.id
+              ? { ...item, customArtworkUri }
+              : item,
+          ),
+        );
+      } catch (error) {
+        if (Platform.OS === 'web') await removeWebCustomArtwork(track.id);
+        else if (customArtworkUri) {
+          const newFile = new File(customArtworkUri);
+          if (newFile.exists) newFile.delete();
+        }
+        throw error;
+      }
+      if (Platform.OS !== 'web' && track.customArtworkUri) {
+        const previousFile = new File(track.customArtworkUri);
+        if (previousFile.exists && previousFile.uri !== customArtworkUri) previousFile.delete();
+      }
       setNotice(`Artwork updated for “${track.title}”.`);
     } catch (error) {
       setNotice(`Could not update artwork: ${errorMessage(error)}`);
@@ -3748,22 +4225,33 @@ function MusicPlayer() {
 
   const clearTrackArtwork = async (track: Track) => {
     try {
+      let previousWebArtwork: Blob | undefined;
+      if (track.customArtworkUri && Platform.OS === 'web') {
+        previousWebArtwork = await loadWebCustomArtwork(track.id);
+        await removeWebCustomArtwork(track.id);
+      }
+      try {
+        await updateLibrary((currentTracks) =>
+          currentTracks.map((item) =>
+            item.id === track.id
+              ? { ...item, customArtworkUri: undefined }
+              : item,
+          ),
+        );
+      } catch (error) {
+        if (previousWebArtwork) {
+          await saveWebCustomArtwork(track.id, previousWebArtwork);
+        }
+        throw error;
+      }
       if (track.customArtworkUri) {
         if (Platform.OS === 'web') {
-          await removeWebCustomArtwork(track.id);
           revokeWebObjectUrl(track.customArtworkUri);
         } else {
           const file = new File(track.customArtworkUri);
           if (file.exists) file.delete();
         }
       }
-      await updateLibrary((currentTracks) =>
-        currentTracks.map((item) =>
-          item.id === track.id
-            ? { ...item, customArtworkUri: undefined }
-            : item,
-        ),
-      );
       setNotice(`Custom artwork cleared for “${track.title}”.`);
     } catch (error) {
       setNotice(`Could not clear artwork: ${errorMessage(error)}`);
@@ -3811,7 +4299,9 @@ function MusicPlayer() {
               setNotice(`Could not close playback controls: ${errorMessage(error)}`);
             });
           }
-          setPlaybackQueue((queue) => queue.filter((item) => item.id !== track.id));
+          const nextQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
+          playbackQueueRef.current = nextQueue;
+          setPlaybackQueue(nextQueue);
           try {
             if (Platform.OS === 'web') {
               await removeWebAudio(track.id);
@@ -3854,6 +4344,317 @@ function MusicPlayer() {
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: removeFromLibrary },
     ]);
+  };
+
+  const analyticsTracks = useMemo(() => {
+    const cutoff =
+      analyticsRange === 'week'
+        ? epochTime() - 7 * 24 * 60 * 60_000
+        : analyticsRange === 'month'
+          ? epochTime() - 30 * 24 * 60 * 60_000
+          : 0;
+    return tracks.filter((track) =>
+      cutoff === 0 || (track.lastPlayedAt ?? 0) >= cutoff,
+    );
+  }, [analyticsRange, tracks]);
+
+  const exportAnalytics = async () => {
+    const analytics = {
+      range: analyticsRange,
+      listeningSeconds: analyticsTracks.reduce(
+        (total, track) => total + (track.listeningSeconds ?? 0),
+        0,
+      ),
+      playCount: analyticsTracks.reduce(
+        (total, track) => total + (track.playCount ?? 0),
+        0,
+      ),
+      tracks: analyticsTracks.map((track) => ({
+        id: track.id,
+        title: track.title,
+        artist: track.artist,
+        album: track.album,
+        playCount: track.playCount ?? 0,
+        listeningSeconds: track.listeningSeconds ?? 0,
+        lastPlayedAt: track.lastPlayedAt,
+      })),
+    };
+    const content = JSON.stringify(analytics, null, 2);
+    try {
+      if (Platform.OS === 'web') {
+        const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `soundroom-analytics-${analyticsRange}.json`;
+        anchor.click();
+        URL.revokeObjectURL(url);
+      } else {
+        const file = new File(Paths.cache, `soundroom-analytics-${analyticsRange}.json`);
+        file.create({ overwrite: true, intermediates: true });
+        await file.write(content);
+        await File.preview(file);
+      }
+      setNotice('Listening analytics exported.');
+    } catch (error) {
+      setNotice(`Could not export analytics: ${errorMessage(error)}`);
+    }
+  };
+
+  const resetAnalytics = () => {
+    const reset = () => {
+      void updateLibrary((currentTracks) =>
+        currentTracks.map((track) => ({
+          ...track,
+          playCount: 0,
+          listeningSeconds: 0,
+          lastPlayedAt: undefined,
+        })),
+      ).then(() => setNotice('Listening analytics reset.'))
+        .catch((error: unknown) => {
+          setNotice(`Could not reset analytics: ${errorMessage(error)}`);
+        });
+    };
+    if (Platform.OS === 'web') {
+      if (globalThis.confirm('Reset all listening statistics?')) reset();
+      return;
+    }
+    Alert.alert(
+      'Reset listening statistics?',
+      'This clears play counts, listening time, and last-played history on this device.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Reset', style: 'destructive', onPress: reset },
+      ],
+    );
+  };
+
+  const exportM3u8 = async (playlist?: Playlist) => {
+    const exportedPlaylist = playlist ?? {
+      id: 'library',
+      name: 'Soundroom Library',
+      trackIds: tracks.map((track) => track.id),
+      createdAt: monotonicWallTime(),
+      updatedAt: monotonicWallTime(),
+    };
+    const lines = [
+      '#EXTM3U',
+      `#PLAYLIST:${exportedPlaylist.name}`,
+      ...exportedPlaylist.trackIds
+        .map((id) => tracks.find((track) => track.id === id))
+        .filter((track): track is Track => Boolean(track))
+        .flatMap((track) => [
+          `#EXTINF:${Math.max(0, Math.round(track.duration ?? 0))},${track.artist} - ${track.title}`,
+          track.sourceUri ?? track.uri,
+        ]),
+    ];
+    const content = `${lines.join('\n')}\n`;
+    try {
+      if (Platform.OS === 'web') {
+        const blob = new Blob([content], { type: 'audio/x-mpegurl;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `${exportedPlaylist.name.replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'playlist'}.m3u8`;
+        anchor.click();
+        URL.revokeObjectURL(url);
+      } else {
+        const file = new File(Paths.cache, `${exportedPlaylist.name.replace(/[^a-z0-9]+/gi, '-') || 'playlist'}.m3u8`);
+        file.create({ overwrite: true, intermediates: true });
+        await file.write(content);
+        await File.preview(file);
+      }
+      setNotice(`Playlist exported: ${exportedPlaylist.name}`);
+    } catch (error) {
+      setNotice(`Could not export playlist: ${errorMessage(error)}`);
+    }
+  };
+
+  const importM3u8 = async () => {
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: ['audio/x-mpegurl', 'application/vnd.apple.mpegurl', 'text/plain', '*/*'],
+        multiple: false,
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled) return;
+      const asset = result.assets[0];
+      if (!asset) return;
+      const content = Platform.OS === 'web'
+        ? asset.file ? await asset.file.text() : ''
+        : await new File(asset.uri).text();
+      if (!content) throw new Error('The playlist file is empty.');
+      const playlistNameLine = content
+        .split(/\r?\n/)
+        .find((line) => line.startsWith('#PLAYLIST:'));
+      const importedName = playlistNameLine?.replace('#PLAYLIST:', '').trim() || 'Imported playlist';
+      const entries = content
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line && !line.startsWith('#'));
+      const matchedIds: string[] = [];
+      const missing: string[] = [];
+      for (const entry of entries) {
+        const normalizedEntry = entry.toLocaleLowerCase();
+        const match = tracks.find((track) =>
+          track.sourceUri?.toLocaleLowerCase() === normalizedEntry ||
+          track.uri.toLocaleLowerCase() === normalizedEntry ||
+          track.fileName.toLocaleLowerCase() === normalizedEntry ||
+          track.fileName.toLocaleLowerCase().includes(normalizedEntry.split('/').pop() ?? ''),
+        );
+        if (match) {
+          if (!matchedIds.includes(match.id)) matchedIds.push(match.id);
+        } else {
+          missing.push(entry);
+        }
+      }
+      if (matchedIds.length === 0) {
+        setNotice(`No library tracks matched this playlist. ${missing.length} entries were missing.`);
+        return;
+      }
+      let finalName = importedName;
+      let suffix = 2;
+      while (playlistsRef.current.some((playlist) =>
+        playlist.name.toLocaleLowerCase() === finalName.toLocaleLowerCase(),
+      )) {
+        finalName = `${importedName} (${suffix})`;
+        suffix += 1;
+      }
+      await updatePlaylists((currentPlaylists) => [
+        ...currentPlaylists,
+        {
+          id: `playlist-m3u-${Date.now()}`,
+          name: finalName,
+          trackIds: matchedIds,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+      ]);
+      setNotice(
+        `Imported ${matchedIds.length} track${matchedIds.length === 1 ? '' : 's'}${missing.length ? `; ${missing.length} missing` : ''}.`,
+      );
+    } catch (error) {
+      setNotice(`Could not import playlist: ${errorMessage(error)}`);
+    }
+  };
+
+  const findDuplicateGroups = () => {
+    const normalized = (value: string) =>
+      value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+    const groups = new Map<string, Track[]>();
+    for (const track of tracks) {
+      const key = track.sourceUri
+        ? `uri:${normalized(track.sourceUri)}`
+        : `tag:${normalized(track.title)}:${normalized(track.artist)}:${track.duration ?? 0}`;
+      const group = groups.get(key) ?? [];
+      group.push(track);
+      groups.set(key, group);
+    }
+    return [...groups.values()].filter((group) => group.length > 1);
+  };
+
+  const mergeDuplicateTracks = async () => {
+    const groups = findDuplicateGroups();
+    if (groups.length === 0) {
+      setNotice('No duplicate tracks found.');
+      return;
+    }
+    const keeperByDuplicateId = new Map<string, string>();
+    const removeIds = new Set<string>();
+    for (const group of groups) {
+      const keeper = group.slice().sort((first, second) =>
+        (second.playCount ?? 0) - (first.playCount ?? 0) ||
+        (second.listeningSeconds ?? 0) - (first.listeningSeconds ?? 0),
+      )[0];
+      for (const track of group) {
+        if (track.id === keeper.id) continue;
+        keeperByDuplicateId.set(track.id, keeper.id);
+        removeIds.add(track.id);
+      }
+    }
+    try {
+      await updateLibrary((currentTracks) =>
+        currentTracks
+          .map((track) => {
+            const duplicateIds = [...keeperByDuplicateId.entries()]
+              .filter(([, keeperId]) => keeperId === track.id)
+              .map(([duplicateId]) => duplicateId);
+            if (duplicateIds.length === 0) return track;
+            const duplicates = currentTracks.filter((item) => duplicateIds.includes(item.id));
+            return {
+              ...track,
+              playCount: (track.playCount ?? 0) +
+                duplicates.reduce((total, item) => total + (item.playCount ?? 0), 0),
+              listeningSeconds: (track.listeningSeconds ?? 0) +
+                duplicates.reduce((total, item) => total + (item.listeningSeconds ?? 0), 0),
+              lastPlayedAt: Math.max(
+                track.lastPlayedAt ?? 0,
+                ...duplicates.map((item) => item.lastPlayedAt ?? 0),
+              ) || undefined,
+            };
+          })
+          .filter((track) => !removeIds.has(track.id)),
+      );
+      await updatePlaylists((currentPlaylists) =>
+        currentPlaylists.map((playlist) => ({
+          ...playlist,
+          trackIds: [...new Set(
+            playlist.trackIds.map((id) => keeperByDuplicateId.get(id) ?? id),
+          )],
+          updatedAt: Date.now(),
+        })),
+      );
+      setNotice(`Merged ${removeIds.size} duplicate track${removeIds.size === 1 ? '' : 's'}.`);
+    } catch (error) {
+      setNotice(`Could not merge duplicates: ${errorMessage(error)}`);
+    }
+  };
+
+  const openMetadataEditor = (track: Track) => {
+    setMetadataEditorTrack(track);
+    setMetadataEditorFields({
+      title: track.title,
+      artist: track.artist,
+      album: track.album ?? '',
+      albumArtist: track.albumArtist ?? '',
+      composer: track.composer ?? '',
+      genre: track.genre ?? '',
+    });
+    setIsMetadataEditorOpen(true);
+  };
+
+  const saveMetadataEditor = async () => {
+    if (!metadataEditorTrack) return;
+    const title = metadataEditorFields.title.trim();
+    const artist = metadataEditorFields.artist.trim();
+    if (!title || !artist) {
+      setNotice('Track title and artist are required.');
+      return;
+    }
+    try {
+      await updateLibrary((currentTracks) =>
+        currentTracks.map((track) =>
+          track.id === metadataEditorTrack.id
+            ? {
+                ...track,
+                title,
+                artist,
+                album: metadataEditorFields.album.trim() || undefined,
+                albumArtist: metadataEditorFields.albumArtist.trim() || undefined,
+                composer: metadataEditorFields.composer.trim() || undefined,
+                genre: metadataEditorFields.genre.trim() || undefined,
+                metadataLoaded: true,
+                metadataVersion: TRACK_METADATA_VERSION,
+              }
+            : track,
+        ),
+      );
+      setIsMetadataEditorOpen(false);
+      setMetadataEditorTrack(null);
+      setNotice('Track metadata updated.');
+    } catch (error) {
+      setNotice(`Could not update track metadata: ${errorMessage(error)}`);
+    }
   };
 
   const openPlaylistEditor = (playlist?: Playlist, trackId?: string) => {
@@ -3984,6 +4785,15 @@ function MusicPlayer() {
 
   const renderTrack = ({ item, index }: { item: Track; index: number }) => {
     const isCurrent = currentTrack?.id === item.id;
+    const unavailable = item.unavailable === true;
+    const unavailableLabel =
+      item.unavailableReason === 'permission'
+        ? 'FOLDER ACCESS LOST'
+        : item.unavailableReason === 'unsupported'
+          ? 'UNSUPPORTED FORMAT'
+          : unavailable
+            ? 'FILE UNAVAILABLE'
+            : 'LOCAL';
 
     return (
       <GlassSurface
@@ -3994,8 +4804,16 @@ function MusicPlayer() {
       >
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`Play ${item.title} by ${item.artist}`}
-          onPress={() => playTrack(item, sortedTracks)}
+          accessibilityLabel={
+            unavailable
+              ? `${item.title} is unavailable: ${unavailableLabel}`
+              : `Play ${item.title} by ${item.artist}`
+          }
+          accessibilityState={{ disabled: unavailable }}
+          disabled={unavailable}
+          onPress={() => {
+            if (!unavailable) playTrack(item, sortedTracks);
+          }}
           style={styles.trackMain}
         >
           <Text style={styles.trackNumber}>
@@ -4010,7 +4828,7 @@ function MusicPlayer() {
               {item.artist}
             </Text>
           </View>
-          <Text style={styles.trackTag}>LOCAL</Text>
+          <Text style={styles.trackTag}>{unavailableLabel}</Text>
         </Pressable>
         <Pressable
           accessibilityRole="button"
@@ -4098,6 +4916,15 @@ function MusicPlayer() {
             </Text>
           </View>
           <Text style={styles.groupArrow}>›</Text>
+        </Pressable>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityLabel={`Export playlist ${playlist.name} as M3U8`}
+          onPress={() => void exportM3u8(playlist)}
+          hitSlop={8}
+          style={styles.playlistManageButton}
+        >
+          <Text style={styles.playlistManageText}>↓</Text>
         </Pressable>
         {!playlist.generatedByAi && (
           <>
@@ -4331,6 +5158,7 @@ function MusicPlayer() {
                 ['favorites', 'Favorites'],
                 ['unplayed', 'Unplayed'],
                 ['ai', 'AI tagged'],
+                ['unavailable', 'Unavailable'],
               ] as const).map(([filter, label]) => (
                 <Pressable
                   accessibilityRole="button"
@@ -4374,20 +5202,72 @@ function MusicPlayer() {
       {currentTrack && (
         <View pointerEvents="none" style={styles.audioHost}>
           <Audio
-            key={currentTrack.id}
+            key="audio-slot-a"
             autoPlay={false}
             context={audioContext ?? undefined}
             loop={isRepeating}
-            onEnded={() => onAudioEnded(currentTrack.id)}
-            onError={(error) => onAudioError(currentTrack.id, error)}
-            onLoad={() => onAudioLoad(currentTrack.id)}
-            onPause={() => onAudioPause(currentTrack.id)}
-            onPlay={() => onAudioPlay(currentTrack.id)}
-            ref={audioRef}
-            source={currentTrack.uri}
+            onEnded={() => {
+              if (activeAudioSlot === 'a') onAudioEnded(currentTrack.id);
+            }}
+            onError={(error) => {
+              if (activeAudioSlot === 'a') onAudioError(currentTrack.id, error);
+            }}
+            onLoad={() => {
+              if (activeAudioSlot === 'a') {
+                onAudioLoad(currentTrack.id, 'a');
+              } else if (incomingTrack) {
+                onAudioLoad(incomingTrack.id, 'a');
+              }
+            }}
+            onPause={() => {
+              if (activeAudioSlot === 'a') onAudioPause(currentTrack.id);
+            }}
+            onPlay={() => {
+              if (activeAudioSlot === 'a') onAudioPlay(currentTrack.id);
+            }}
+            playbackRate={playbackSpeed}
+            preservesPitch
+            ref={audioRefA}
+            source={activeAudioSlot === 'a' ? currentTrack.uri : incomingTrack?.uri ?? ''}
             preload={gaplessPlayback ? 'auto' : 'metadata'}
           >
-            <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
+            {activeAudioSlot === 'a' && (
+              <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
+            )}
+          </Audio>
+          <Audio
+            key="audio-slot-b"
+            autoPlay={false}
+            context={audioContext ?? undefined}
+            loop={false}
+            onEnded={() => {
+              if (activeAudioSlot === 'b') onAudioEnded(currentTrack.id);
+            }}
+            onError={(error) => {
+              if (activeAudioSlot === 'b') onAudioError(currentTrack.id, error);
+            }}
+            onLoad={() => {
+              if (activeAudioSlot === 'b') {
+                onAudioLoad(currentTrack.id, 'b');
+              } else if (incomingTrack) {
+                onAudioLoad(incomingTrack.id, 'b');
+              }
+            }}
+            onPause={() => {
+              if (activeAudioSlot === 'b') onAudioPause(currentTrack.id);
+            }}
+            onPlay={() => {
+              if (activeAudioSlot === 'b') onAudioPlay(currentTrack.id);
+            }}
+            playbackRate={playbackSpeed}
+            preservesPitch
+            ref={audioRefB}
+            source={activeAudioSlot === 'b' ? currentTrack.uri : incomingTrack?.uri ?? ''}
+            preload={gaplessPlayback ? 'auto' : 'metadata'}
+          >
+            {activeAudioSlot === 'b' && (
+              <AudioStatusBridge onStatus={onAudioStatus} trackId={currentTrack.id} />
+            )}
           </Audio>
         </View>
       )}
@@ -4526,14 +5406,140 @@ function MusicPlayer() {
                   ))}
                 </ScrollView>
               </View>
+              {Platform.OS !== 'web' && (
+                <View style={styles.settingRow}>
+                  <View style={styles.settingCopy}>
+                    <Text style={styles.settingTitle}>Audio output</Text>
+                    <Text numberOfLines={2} style={styles.settingDescription}>
+                      {audioRouteName} · System-managed Bluetooth and connected speakers
+                    </Text>
+                  </View>
+                </View>
+              )}
               <View style={styles.settingRow}>
                 <View style={styles.settingCopy}>
                   <Text style={styles.settingTitle}>Listening stats</Text>
                   <Text style={styles.settingDescription}>
-                    {formatTime(tracks.reduce((total, track) => total + (track.listeningSeconds ?? 0), 0)).replace(/^/, '')} listened · {tracks.filter((track) => (track.playCount ?? 0) > 0).length} played
+                    {formatTime(analyticsTracks.reduce((total, track) => total + (track.listeningSeconds ?? 0), 0)).replace(/^/, '')} listened · {analyticsTracks.reduce((total, track) => total + (track.playCount ?? 0), 0)} plays
                   </Text>
                 </View>
               </View>
+              <ScrollView
+                accessibilityLabel="Listening analytics range"
+                contentContainerStyle={styles.filterChips}
+                horizontal
+                showsHorizontalScrollIndicator={false}
+              >
+                {([
+                  ['all', 'All time'],
+                  ['month', '30 days'],
+                  ['week', '7 days'],
+                ] as const).map(([range, label]) => (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: analyticsRange === range }}
+                    key={range}
+                    onPress={() => setAnalyticsRange(range)}
+                    style={[styles.filterChip, analyticsRange === range && styles.filterChipSelected]}
+                  >
+                    <Text style={[
+                      styles.filterChipText,
+                      analyticsRange === range && styles.filterChipTextSelected,
+                    ]}>
+                      {label}
+                    </Text>
+                  </Pressable>
+                ))}
+              </ScrollView>
+              {(() => {
+                const topTrack = [...analyticsTracks].sort((first, second) =>
+                  (second.listeningSeconds ?? 0) - (first.listeningSeconds ?? 0) ||
+                  (second.playCount ?? 0) - (first.playCount ?? 0),
+                )[0];
+                return topTrack ? (
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingCopy}>
+                      <Text style={styles.settingTitle}>Top track</Text>
+                      <Text numberOfLines={2} style={styles.settingDescription}>
+                        {topTrack.title} · {topTrack.playCount ?? 0} plays · {formatTime(topTrack.listeningSeconds ?? 0)}
+                      </Text>
+                    </View>
+                  </View>
+                ) : null;
+              })()}
+              {(() => {
+                const artistTotals = new Map<string, { plays: number; seconds: number }>();
+                for (const track of analyticsTracks) {
+                  const artist = track.artist.trim() || 'Unknown artist';
+                  const totals = artistTotals.get(artist) ?? { plays: 0, seconds: 0 };
+                  totals.plays += track.playCount ?? 0;
+                  totals.seconds += track.listeningSeconds ?? 0;
+                  artistTotals.set(artist, totals);
+                }
+                const topArtist = [...artistTotals.entries()].sort((first, second) =>
+                  second[1].seconds - first[1].seconds ||
+                  second[1].plays - first[1].plays,
+                )[0];
+                return topArtist ? (
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingCopy}>
+                      <Text style={styles.settingTitle}>Top artist</Text>
+                      <Text numberOfLines={2} style={styles.settingDescription}>
+                        {topArtist[0]} · {topArtist[1].plays} plays · {formatTime(topArtist[1].seconds)}
+                      </Text>
+                    </View>
+                  </View>
+                ) : (
+                  <View style={styles.settingRow}>
+                    <View style={styles.settingCopy}>
+                      <Text style={styles.settingTitle}>No listening history</Text>
+                      <Text style={styles.settingDescription}>Play a song to populate analytics.</Text>
+                    </View>
+                  </View>
+                );
+              })()}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Export listening analytics"
+                onPress={() => void exportAnalytics()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Export listening analytics (JSON)</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Reset listening analytics"
+                onPress={resetAnalytics}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Reset listening analytics</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Export library as M3U8"
+                onPress={() => void exportM3u8()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Export library playlist (.m3u8)</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Import M3U8 playlist"
+                onPress={() => void importM3u8()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Import M3U/M3U8 playlist</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Merge ${findDuplicateGroups().length} duplicate groups`}
+                onPress={() => void mergeDuplicateTracks()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>
+                  Merge duplicates ({findDuplicateGroups().length} groups)
+                </Text>
+              </Pressable>
               {Platform.OS === 'web' ? (
                 <View style={styles.settingRow}>
                   <View style={styles.settingCopy}>
@@ -5232,6 +6238,34 @@ function MusicPlayer() {
               />
               <Text style={styles.volumeValue}>{Math.round(playerVolume * 100)}%</Text>
             </View>
+            <ScrollView
+              accessibilityLabel="Playback speed"
+              contentContainerStyle={styles.filterChips}
+              horizontal
+              showsHorizontalScrollIndicator={false}
+            >
+              {[0.75, 1, 1.25, 1.5, 2].map((speed) => (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityState={{ selected: playbackSpeed === speed }}
+                  key={speed}
+                  onPress={() => setPlaybackSpeed(speed)}
+                  style={[
+                    styles.filterChip,
+                    playbackSpeed === speed && styles.filterChipSelected,
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.filterChipText,
+                      playbackSpeed === speed && styles.filterChipTextSelected,
+                    ]}
+                  >
+                    {speed}x
+                  </Text>
+                </Pressable>
+              ))}
+            </ScrollView>
 
             <GlassSurface light={isLightTheme} contentStyle={styles.controls} intensity={30} style={styles.controlsGlass}>
               <Pressable
@@ -5293,11 +6327,31 @@ function MusicPlayer() {
               </Pressable>
               <Pressable
                 accessibilityRole="button"
-                accessibilityLabel="Toggle repeat"
-                onPress={() => setIsRepeating((value) => !value)}
+                accessibilityLabel={
+                  isRepeating
+                    ? 'Repeat one; press for repeat all'
+                    : isRepeatAll
+                      ? 'Repeat all; press to turn repeat off'
+                      : 'Repeat off; press for repeat one'
+                }
+                onPress={() => {
+                  if (!isRepeating && !isRepeatAll) {
+                    setIsRepeating(true);
+                  } else if (isRepeating) {
+                    setIsRepeating(false);
+                    setIsRepeatAll(true);
+                  } else {
+                    setIsRepeatAll(false);
+                  }
+                }}
                 style={styles.sideControl}
               >
-                <Text style={[styles.controlGlyph, isRepeating && styles.selectedControl]}>↻</Text>
+                <Text style={[
+                  styles.controlGlyph,
+                  (isRepeating || isRepeatAll) && styles.selectedControl,
+                ]}>
+                  {isRepeating ? '↻1' : isRepeatAll ? '↻∞' : '↻'}
+                </Text>
               </Pressable>
             </GlassSurface>
 
@@ -5356,11 +6410,17 @@ function MusicPlayer() {
               showsVerticalScrollIndicator={false}
             >
               {isAddingQueueTracks ? (
-                tracks.filter((track) => !playbackQueue.some((item) => item.id === track.id)).length === 0 ? (
+                tracks.filter((track) =>
+                  track.unavailable !== true &&
+                  !playbackQueue.some((item) => item.id === track.id),
+                ).length === 0 ? (
                   <Text style={styles.playlistEmptyHint}>Every library song is already in the queue.</Text>
                 ) : (
                   tracks
-                    .filter((track) => !playbackQueue.some((item) => item.id === track.id))
+                    .filter((track) =>
+                      track.unavailable !== true &&
+                      !playbackQueue.some((item) => item.id === track.id),
+                    )
                     .map((track) => (
                       <View
                         key={track.id}
@@ -5470,6 +6530,23 @@ function MusicPlayer() {
               </Pressable>
             </View>
             <View style={styles.trackOptionsList}>
+              {trackOptionsTrack?.unavailable === true && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Rescan folders to restore unavailable track"
+                  onPress={() => {
+                    setTrackOptionsTrack(null);
+                    setDropFolderScanRequest((request) => request + 1);
+                    void scanExistingMusicFolder();
+                  }}
+                  style={({ pressed }) => [
+                    styles.trackOption,
+                    pressed && styles.buttonPressed,
+                  ]}
+                >
+                  <Text style={styles.trackOptionText}>Restore access / rescan</Text>
+                </Pressable>
+              )}
               <Pressable
                 accessibilityRole="button"
                 accessibilityLabel={`Add ${trackOptionsTrack?.title ?? 'song'} to playback queue`}
@@ -5502,6 +6579,20 @@ function MusicPlayer() {
                 ]}
               >
                 <Text style={styles.trackOptionText}>Manage playlists</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Edit metadata for ${trackOptionsTrack?.title ?? 'song'}`}
+                onPress={() => {
+                  if (trackOptionsTrack) openMetadataEditor(trackOptionsTrack);
+                  setTrackOptionsTrack(null);
+                }}
+                style={({ pressed }) => [
+                  styles.trackOption,
+                  pressed && styles.buttonPressed,
+                ]}
+              >
+                <Text style={styles.trackOptionText}>Edit metadata</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -5729,6 +6820,79 @@ function MusicPlayer() {
       </Modal>
       <Modal
         animationType="fade"
+        onRequestClose={() => setIsMetadataEditorOpen(false)}
+        transparent
+        visible={isMetadataEditorOpen}
+      >
+        <View style={styles.detailsBackdrop}>
+          <Pressable
+            accessible={false}
+            onPress={() => setIsMetadataEditorOpen(false)}
+            style={StyleSheet.absoluteFill}
+          />
+          <SafeAreaView style={[styles.detailsSheet, styles.playlistEditorSheet]}>
+            <View style={styles.detailsHeader}>
+              <View style={styles.detailsHeading}>
+                <Text style={styles.eyebrow}>TRACK METADATA</Text>
+                <Text numberOfLines={1} style={styles.detailsTitle}>Library metadata</Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Cancel metadata editing"
+                onPress={() => setIsMetadataEditorOpen(false)}
+                hitSlop={10}
+              >
+                <Text style={styles.detailsClose}>×</Text>
+              </Pressable>
+            </View>
+            <ScrollView contentContainerStyle={styles.playlistEditorContent}>
+              {([
+                ['title', 'Title'],
+                ['artist', 'Artist'],
+                ['album', 'Album'],
+                ['albumArtist', 'Album artist'],
+                ['composer', 'Composer'],
+                ['genre', 'Genre'],
+              ] as const).map(([field, label]) => (
+                <TextInput
+                  accessibilityLabel={label}
+                  key={field}
+                  maxLength={field === 'title' || field === 'artist' ? 120 : 180}
+                  onChangeText={(value) =>
+                    setMetadataEditorFields((current) => ({ ...current, [field]: value }))
+                  }
+                  placeholder={label}
+                  placeholderTextColor={COLORS.muted}
+                  selectionColor={COLORS.accent}
+                  style={[styles.playlistNameInput, { marginBottom: 10 }]}
+                  value={metadataEditorFields[field]}
+                />
+              ))}
+              <Text style={styles.settingsNote}>
+                Changes are library-only and do not rewrite the source audio file.
+              </Text>
+              <View style={styles.playlistEditorActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setIsMetadataEditorOpen(false)}
+                  style={styles.playlistCancelButton}
+                >
+                  <Text style={styles.playlistCancelText}>CANCEL</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => void saveMetadataEditor()}
+                  style={styles.playlistSaveButton}
+                >
+                  <Text style={styles.playlistSaveText}>SAVE</Text>
+                </Pressable>
+              </View>
+            </ScrollView>
+          </SafeAreaView>
+        </View>
+      </Modal>
+      <Modal
+        animationType="fade"
         onRequestClose={() => setIsPlaylistEditorOpen(false)}
         transparent
         visible={isPlaylistEditorOpen}
@@ -5837,10 +7001,12 @@ function MusicPlayer() {
                   key={minutes}
                   onPress={() => {
                     setSleepTimerMinutes(minutes);
-                    setSleepTimerEndsAt(
-                      minutes > 0 ? Date.now() + minutes * 60_000 : null,
-                    );
+                    const endAt = minutes > 0 ? Date.now() + minutes * 60_000 : null;
+                    setSleepTimerEndsAt(endAt);
                     setSleepTimerRemainingMinutes(minutes);
+                    if (endAt === null) {
+                      void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
+                    }
                     setNotice(
                       minutes > 0
                         ? `Sleep timer set for ${minutes} minutes.`

@@ -110,8 +110,9 @@ function createGeneratedPlaylists(
   for (const track of eligibleTracks) {
     for (const tag of track.aiTags ?? []) {
       const normalizedLabel = tag.label.trim().toLocaleLowerCase();
+      const normalizedCategory = tag.category.trim().toLocaleLowerCase();
       if (!normalizedLabel) continue;
-      const id = `soundroom-ai:${tag.category}:${normalizedLabel}`;
+      const id = `soundroom-ai:${normalizedCategory}:${normalizedLabel}`;
       const group = tracksByTag.get(id) ?? { label: tag.label.trim(), trackIds: [] };
       if (!group.trackIds.includes(track.id)) group.trackIds.push(track.id);
       tracksByTag.set(id, group);
