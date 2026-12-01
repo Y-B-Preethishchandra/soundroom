@@ -39,7 +39,6 @@ import {
   LayoutAnimation,
   Modal,
   PanResponder,
-  Pressable,
   ScrollView,
   StyleSheet,
   Text,
@@ -60,6 +59,14 @@ import EqualizerSheet, {
   type EqualizerSettings,
 } from './EqualizerSheet';
 import GlassSurface from './GlassSurface';
+import IPTVScreen from './IPTVScreen';
+import Pressable from './src/TVFocusablePressable';
+import {
+  DEFAULT_SETTINGS as DEFAULT_IPTV_SETTINGS,
+  parsePlayerSettings,
+  SETTINGS_KEY as IPTV_SETTINGS_KEY,
+  type PlayerSettings,
+} from './src/storage';
 import {
   MUSIC_AI_ENABLED_KEY,
   MUSIC_LIBRARY_KEY,
@@ -1498,6 +1505,7 @@ function QueueDragHandle({
 function MusicPlayer() {
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
+  const isAndroidTv = Platform.OS === 'android' && Platform.isTV;
   const playerArtworkSize = Math.min(screenWidth - 60, 340);
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [themeReady, setThemeReady] = useState(false);
@@ -1576,6 +1584,10 @@ function MusicPlayer() {
   const [isPlayerOpen, setIsPlayerOpen] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [isIptvTab, setIsIptvTab] = useState(isAndroidTv);
+  const [hasVisitedIptvTab, setHasVisitedIptvTab] = useState(isAndroidTv);
+  const [iptvSettings, setIptvSettings] =
+    useState<PlayerSettings>(DEFAULT_IPTV_SETTINGS);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
   const [isAddingQueueTracks, setIsAddingQueueTracks] = useState(false);
   const [draggingQueueTrackId, setDraggingQueueTrackId] = useState<string | null>(null);
@@ -1614,6 +1626,30 @@ function MusicPlayer() {
   const [audioRoutePreference, setAudioRoutePreference] =
     useState<'systemDefault' | 'speaker' | 'earpiece'>('systemDefault');
   const [notice, setNotice] = useState('');
+  const updateIptvSettings = useCallback((next: PlayerSettings) => {
+    setIptvSettings(next);
+    void AsyncStorage.setItem(IPTV_SETTINGS_KEY, JSON.stringify(next)).catch(
+      (error: unknown) =>
+        setNotice(`Could not save IPTV settings: ${errorMessage(error)}`),
+    );
+  }, []);
+  useEffect(() => {
+    let active = true;
+    void AsyncStorage.getItem(IPTV_SETTINGS_KEY)
+      .then((stored) => {
+        if (!active) return;
+        const restored = parsePlayerSettings(stored);
+        setIptvSettings(restored);
+      })
+      .catch((error: unknown) => {
+        if (active) {
+          setNotice(`Could not load IPTV settings: ${errorMessage(error)}`);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
   const tracksRef = useRef<Track[]>([]);
   const [queueRowOffsets, setQueueRowOffsets] = useState(
     () => new Map<string, Animated.Value>(),
@@ -3917,7 +3953,7 @@ function MusicPlayer() {
     const songCount = importedTracks.length;
     const importMessage =
       !copyToAppStorage
-        ? `${songCount} ${songCount === 1 ? 'song was' : 'songs were'} added without copying audio into Soundroom.`
+        ? `${songCount} ${songCount === 1 ? 'song was' : 'songs were'} added without copying audio into WaveDeck.`
         : source === 'folder'
         ? `${songCount} ${songCount === 1 ? 'song' : 'songs'} imported from the folder.`
         : songCount === 1
@@ -4178,7 +4214,7 @@ function MusicPlayer() {
       const directory = await Directory.pickDirectoryAsync(dropFolderUri ?? undefined);
       await AsyncStorage.setItem(DROP_FOLDER_KEY, directory.uri);
       setDropFolderUri(directory.uri);
-      setNotice('Music folder connected. New songs copied there will be added when Soundroom opens.');
+      setNotice('Music folder connected. New songs copied there will be added when WaveDeck opens.');
     } catch (error) {
       if (!isPickerCancelled(error)) {
         setNotice(`Could not connect music folder: ${errorMessage(error)}`);
@@ -4545,13 +4581,13 @@ function MusicPlayer() {
     };
 
     if (Platform.OS === 'web') {
-      if (globalThis.confirm(`${track.title} will be removed from Soundroom.`)) {
+      if (globalThis.confirm(`${track.title} will be removed from WaveDeck.`)) {
         removeFromLibrary();
       }
       return;
     }
 
-    Alert.alert('Remove this song?', `${track.title} will be removed from Soundroom.`, [
+    Alert.alert('Remove this song?', `${track.title} will be removed from WaveDeck.`, [
       { text: 'Cancel', style: 'cancel' },
       { text: 'Remove', style: 'destructive', onPress: removeFromLibrary },
     ]);
@@ -4625,11 +4661,11 @@ function MusicPlayer() {
         const url = URL.createObjectURL(blob);
         const anchor = document.createElement('a');
         anchor.href = url;
-        anchor.download = `soundroom-analytics-${analyticsRange}.json`;
+        anchor.download = `wavedeck-analytics-${analyticsRange}.json`;
         anchor.click();
         URL.revokeObjectURL(url);
       } else {
-        const file = new File(Paths.cache, `soundroom-analytics-${analyticsRange}.json`);
+        const file = new File(Paths.cache, `wavedeck-analytics-${analyticsRange}.json`);
         file.create({ overwrite: true, intermediates: true });
         await file.write(content);
         await File.preview(file);
@@ -4675,7 +4711,7 @@ function MusicPlayer() {
   const exportM3u8 = async (playlist?: Playlist) => {
     const exportedPlaylist = playlist ?? {
       id: 'library',
-      name: 'Soundroom Library',
+      name: 'WaveDeck Library',
       trackIds: tracks.map((track) => track.id),
       createdAt: monotonicWallTime(),
       updatedAt: monotonicWallTime(),
@@ -5260,8 +5296,10 @@ function MusicPlayer() {
     'Songs';
   const activeBrowseMode =
     BROWSE_MODES.find((mode) => mode.id === browseMode) ?? BROWSE_MODES[0];
-  const isBrowseSelected = !isSettingsOpen && browseMode !== 'playlists';
-  const isPlaylistsSelected = !isSettingsOpen && browseMode === 'playlists';
+  const isBrowseSelected =
+    !isIptvTab && !isSettingsOpen && browseMode !== 'playlists';
+  const isPlaylistsSelected =
+    !isIptvTab && !isSettingsOpen && browseMode === 'playlists';
   const currentCount = listingPlaylists
     ? visiblePlaylists.length
     : listingGroups
@@ -5303,7 +5341,7 @@ function MusicPlayer() {
           <View style={styles.brandIcon}>
             <Text style={styles.brandIconText}>♫</Text>
           </View>
-          <Text style={styles.brandName}>SOUNDROOM</Text>
+          <Text style={styles.brandName}>WAVEDECK</Text>
         </View>
       </View>
 
@@ -5578,7 +5616,29 @@ function MusicPlayer() {
           </Audio>
         </View>
       )}
-      <BlurTargetView ref={libraryBlurTarget} style={styles.libraryBlurTarget}>
+      {hasVisitedIptvTab && (
+        <View
+          style={[
+            styles.libraryBlurTarget,
+            !isIptvTab && styles.hiddenTab,
+          ]}
+        >
+          <IPTVScreen
+            active={isIptvTab}
+            bottomInset={(currentTrack ? 196 : 128) + insets.bottom}
+            settings={iptvSettings}
+            onSettingsChange={updateIptvSettings}
+            theme={theme}
+          />
+        </View>
+      )}
+      <BlurTargetView
+        ref={libraryBlurTarget}
+        style={[
+          styles.libraryBlurTarget,
+          isIptvTab && styles.hiddenTab,
+        ]}
+      >
         {isSettingsOpen ? (
           <ScrollView
             contentContainerStyle={[
@@ -5607,7 +5667,7 @@ function MusicPlayer() {
                 <View style={styles.brandIcon}>
                   <Text style={styles.brandIconText}>♫</Text>
                 </View>
-                <Text style={styles.brandName}>SOUNDROOM</Text>
+                <Text style={styles.brandName}>WAVEDECK</Text>
               </View>
             </View>
             <View style={styles.settingsHeading}>
@@ -6041,6 +6101,41 @@ function MusicPlayer() {
               intensity={28}
               style={[styles.settingsCard, styles.settingsImportCard]}
             >
+              <Text style={styles.eyebrow}>IPTV</Text>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Shared appearance</Text>
+                  <Text style={styles.settingDescription}>
+                    The IPTV tab uses the {theme} theme selected above.
+                  </Text>
+                </View>
+              </View>
+              <View style={styles.settingsDivider} />
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>Playback output</Text>
+                  <Text style={styles.settingDescription}>
+                    IPTV follows the system media route. Choose Bluetooth from
+                    your device’s audio output controls.
+                    {Platform.OS === 'ios' ? ' Use AirPlay in the IPTV player.' : ''}
+                    {Platform.OS !== 'web'
+                      ? ' Cast with Chromecast from the IPTV player.'
+                      : ' Chromecast is available in native builds.'}
+                  </Text>
+                </View>
+              </View>
+              <Text style={styles.settingsNote}>
+                The music equalizer does not process IPTV video audio yet.
+                AirPlay and Chromecast play the stream on the receiving device.
+                Add playlists and guides in the IPTV tab.
+              </Text>
+            </GlassSurface>
+            <GlassSurface
+              light={isLightTheme}
+              contentStyle={styles.settingsCardContent}
+              intensity={28}
+              style={[styles.settingsCard, styles.settingsImportCard]}
+            >
               <Text style={styles.eyebrow}>MUSIC LIBRARY</Text>
               <Text style={styles.settingDescription}>
                 Add songs and folders to your library.
@@ -6105,7 +6200,7 @@ function MusicPlayer() {
                       Scan existing folder for music
                     </Text>
                     <Text style={styles.settingDescription}>
-                      Add tracks without copying audio into Soundroom.
+                      Add tracks without copying audio into WaveDeck.
                     </Text>
                   </View>
                 </Pressable>
@@ -6435,7 +6530,8 @@ function MusicPlayer() {
               accessibilityLabel={`Browse categories, current category ${activeBrowseMode.label}`}
               accessibilityState={{ expanded: isBrowseMenuOpen }}
               onPress={() => {
-                setIsBrowseMenuOpen((isOpen) => !isOpen);
+                setIsIptvTab(false);
+                setIsBrowseMenuOpen((isOpen) => isIptvTab ? false : !isOpen);
               }}
               style={[
                 styles.browseTab,
@@ -6461,6 +6557,7 @@ function MusicPlayer() {
               accessibilityLabel="Playlists"
               accessibilityState={{ selected: isPlaylistsSelected }}
               onPress={() => {
+                setIsIptvTab(false);
                 setIsBrowseMenuOpen(false);
                 setIsSettingsOpen(false);
                 setBrowseMode('playlists');
@@ -6493,26 +6590,55 @@ function MusicPlayer() {
               accessibilityLabel="Settings"
               accessibilityState={{ selected: isSettingsOpen }}
               onPress={() => {
+                setIsIptvTab(false);
                 setIsBrowseMenuOpen(false);
                 setIsSettingsOpen(true);
               }}
               style={[
                 styles.browseTab,
-                isSettingsOpen && styles.browseTabSelected,
+                !isIptvTab && isSettingsOpen && styles.browseTabSelected,
               ]}
             >
               <DockIcon
                 name="settings"
-                color={isSettingsOpen ? COLORS.dockSelectedText : COLORS.dockText}
+                color={
+                  !isIptvTab && isSettingsOpen
+                    ? COLORS.dockSelectedText
+                    : COLORS.dockText
+                }
               />
               <Text
                 numberOfLines={1}
                 style={[
                   styles.browseTabText,
-                  isSettingsOpen && styles.browseTabTextSelected,
+                  !isIptvTab && isSettingsOpen && styles.browseTabTextSelected,
                 ]}
               >
                 Settings
+              </Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="IPTV"
+              accessibilityState={{ selected: isIptvTab }}
+              onPress={() => {
+                setIsIptvTab(true);
+                setHasVisitedIptvTab(true);
+                setIsBrowseMenuOpen(false);
+                setIsSettingsOpen(false);
+              }}
+              style={[
+                styles.browseTab,
+                isIptvTab && styles.browseTabSelected,
+              ]}
+            >
+              <Text
+                style={[
+                  styles.browseTabText,
+                  isIptvTab && styles.browseTabTextSelected,
+                ]}
+              >
+                IPTV
               </Text>
             </Pressable>
           </GlassSurface>
@@ -7542,6 +7668,9 @@ function createStyles(COLORS: ThemeColors, isLight: boolean) {
   },
   libraryBlurTarget: {
     flex: 1,
+  },
+  hiddenTab: {
+    display: 'none',
   },
   listContent: {
     paddingHorizontal: 22,

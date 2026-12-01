@@ -27,6 +27,7 @@ export type ThemeColors = {
   artworkOrb: string;
   artworkNote: string;
   error: string;
+  errorSurface: string;
 };
 
 export const THEME_COLORS: Record<ThemeMode, ThemeColors> = {
@@ -57,6 +58,7 @@ export const THEME_COLORS: Record<ThemeMode, ThemeColors> = {
     artworkOrb: 'rgba(255,255,255,0.22)',
     artworkNote: 'rgba(20,22,17,0.82)',
     error: '#F08D7E',
+    errorSurface: '#3A211F',
   },
   light: {
     background: '#F5F5EF',
@@ -85,5 +87,6 @@ export const THEME_COLORS: Record<ThemeMode, ThemeColors> = {
     artworkOrb: 'rgba(255,255,255,0.38)',
     artworkNote: 'rgba(20,22,17,0.82)',
     error: '#B42318',
+    errorSurface: '#FCE9E7',
   },
 };

@@ -4,7 +4,7 @@ set -euo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="$PROJECT_ROOT/build/local-apk"
 APK_PATH="$PROJECT_ROOT/android/app/build/outputs/apk/release/app-release.apk"
-OUTPUT_PATH="$BUILD_DIR/Soundroom.apk"
+OUTPUT_PATH="$BUILD_DIR/WaveDeck.apk"
 
 if [[ ! -x "$PROJECT_ROOT/node_modules/.bin/expo" ]]; then
   echo "Expo is not installed locally. Run npm install first." >&2

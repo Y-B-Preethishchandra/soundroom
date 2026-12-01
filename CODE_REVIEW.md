@@ -1,4 +1,4 @@
-# Soundroom Code Review
+# WaveDeck Code Review
 
 Date: 2026-11-22
 

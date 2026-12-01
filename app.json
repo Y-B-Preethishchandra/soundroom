@@ -1,7 +1,7 @@
 {
   "expo": {
-    "name": "Soundroom",
-    "slug": "soundroom-local-player",
+    "name": "WaveDeck",
+    "slug": "wavedeck-local-player",
     "version": "1.0.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
@@ -9,13 +9,17 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.anonymous.soundroomlocalplayer",
+      "icon": {
+        "light": "./assets/icon.png",
+        "dark": "./assets/icon-dark.png"
+      },
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
       }
     },
     "android": {
       "adaptiveIcon": {
-        "backgroundColor": "#E6F4FE",
+        "backgroundColor": "#F5F5EF",
         "foregroundImage": "./assets/android-icon-foreground.png",
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
@@ -36,6 +40,7 @@
     "plugins": [
       "expo-background-task",
       "./plugins/with-workmanager-proguard",
+      "./plugins/with-android-tv",
       [
         "react-native-audio-api",
         {
@@ -57,6 +62,20 @@
         {
           "enableFileSharing": true,
           "supportsOpeningDocumentsInPlace": true
+        }
+      ],
+      [
+        "expo-video",
+        {
+          "supportsBackgroundPlayback": true,
+          "supportsPictureInPicture": true
+        }
+      ],
+      [
+        "react-native-google-cast",
+        {
+          "receiverAppId": "CC1AD845",
+          "iosStartDiscoveryAfterFirstTapOnCastButton": true
         }
       ]
     ],

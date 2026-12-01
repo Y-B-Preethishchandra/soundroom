@@ -121,7 +121,7 @@ export async function analyzeAudio(input: string | ArrayBuffer): Promise<MusicAi
 
   const temporaryFile = new File(
     Paths.cache,
-    `soundroom-ai-${Date.now()}-${temporaryAnalysisFileId++}.audio`,
+    `wavedeck-ai-${Date.now()}-${temporaryAnalysisFileId++}.audio`,
   );
   try {
     await new File(input).copy(temporaryFile);

@@ -1,5 +1,5 @@
 {
-  "name": "musicplayer",
+  "name": "wavedeck",
   "version": "1.0.0",
   "main": "index.ts",
   "dependencies": {
@@ -11,24 +11,30 @@
     "expo-dev-client": "~58.0.18",
     "expo-document-picker": "~58.0.4",
     "expo-file-system": "~58.0.13",
+    "expo-network": "~58.0.6",
     "expo-status-bar": "~58.0.4",
     "expo-task-manager": "~58.0.13",
+    "expo-video": "~58.0.14",
+    "fast-xml-parser": "^5.12.1",
     "jsmediatags": "^3.9.7",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.1",
     "react-native-audio-api": "^1.0.0",
     "react-native-fast-tflite": "^3.0.1",
+    "react-native-google-cast": "^4.9.1",
     "react-native-nitro-modules": "^0.37.2",
     "react-native-safe-area-context": "~5.11.1",
     "react-native-volume-manager": "2.2.0",
     "react-native-web": "^0.21.4"
   },
   "devDependencies": {
+    "@types/node": "^26.6.11",
     "@types/react": "~19.3.0",
     "eslint": "^9.0.0",
     "eslint-config-expo": "~58.0.4",
     "patch-package": "^8.0.1",
+    "tsx": "^4.23.15",
     "typescript": "~6.0.3"
   },
   "scripts": {
@@ -42,8 +48,12 @@
     "build:ipa": "npx eas-cli@latest build --platform ios --profile ipa",
     "build:sidestore": "bash scripts/build-sidestore-ipa.sh",
     "lint": "expo lint",
-    "test": "node --test tests/*.test.cjs",
+    "test": "node --import tsx --test tests/*.test.ts tests/*.test.cjs",
     "postinstall": "patch-package"
   },
-  "private": true
+  "private": true,
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "fsevents@2.3.3": true
+  }
 }
