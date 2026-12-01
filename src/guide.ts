@@ -56,7 +56,7 @@ export function guideChannelMatches(
     ? normalizeIdentity(playlistChannel.tvgId)
     : "";
   const guideId = normalizeIdentity(guideChannel.id);
-  if (playlistId && guideId) return playlistId === guideId;
+  if (playlistId && guideId && playlistId === guideId) return true;
   const playlistNames = new Set(identityVariants(playlistChannel.name));
   return identityVariants(guideChannel.name).some((name) =>
     playlistNames.has(name)
@@ -99,7 +99,7 @@ function decodeXml(value: string): string {
 
 function parseXmltvDate(value: string | undefined): number | undefined {
   const match = value?.trim().match(
-    /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-])(\d{2})(\d{2}))?$/,
+    /^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(?:\s*([+-])(\d{2})(?::?(\d{2}))?)?$/,
   );
   if (!match) return undefined;
 
@@ -115,6 +115,9 @@ function parseXmltvDate(value: string | undefined): number | undefined {
     offsetHour,
     offsetMinute,
   ] = match;
+  const offsetHours = Number(offsetHour ?? 0);
+  const offsetMinutes = Number(offsetMinute ?? 0);
+  if (offsetHours > 23 || offsetMinutes > 59) return undefined;
   const timestamp = Date.UTC(
     Number(year),
     Number(month) - 1,

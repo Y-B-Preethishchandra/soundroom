@@ -40,6 +40,7 @@
     },
     "plugins": [
       "expo-background-task",
+      "./plugins/with-min-sdk",
       "./plugins/with-workmanager-proguard",
       "./plugins/with-android-tv",
       [

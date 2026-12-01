@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { VLCPlayer } from "react-native-vlc-media-player";
 import type { VlcStreamPlayerProps } from "./VlcStreamPlayer.types";
 
@@ -12,6 +12,26 @@ export default function VlcStreamPlayer({
   onPlaying,
 }: VlcStreamPlayerProps) {
   const source = useMemo(() => ({ uri }), [uri]);
+  const loadingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (paused) {
+      if (loadingTimer.current) clearTimeout(loadingTimer.current);
+      loadingTimer.current = null;
+      onLoading(false);
+      return;
+    }
+    onLoading(true);
+    if (loadingTimer.current) clearTimeout(loadingTimer.current);
+    loadingTimer.current = setTimeout(() => {
+      loadingTimer.current = null;
+      onError("VLC timed out while opening this stream.");
+    }, 15_000);
+    return () => {
+      if (loadingTimer.current) clearTimeout(loadingTimer.current);
+      loadingTimer.current = null;
+    };
+  }, [onError, onLoading, paused, retryKey, uri]);
 
   return (
     <VLCPlayer
@@ -22,18 +42,28 @@ export default function VlcStreamPlayer({
       autoplay={!paused}
       resizeMode="contain"
       onError={() => {
+        if (loadingTimer.current) clearTimeout(loadingTimer.current);
+        loadingTimer.current = null;
         onLoading(false);
         onPlaying(false);
         onError("VLC could not play this stream.");
       }}
-      onLoad={() => onLoading(false)}
+      onLoad={() => onLoading(true)}
       onBuffering={() => onLoading(true)}
       onPlaying={() => {
+        if (loadingTimer.current) clearTimeout(loadingTimer.current);
+        loadingTimer.current = null;
         onLoading(false);
         onPlaying(true);
       }}
-      onPaused={() => onPlaying(false)}
-      onStopped={() => onPlaying(false)}
+      onPaused={() => {
+        onLoading(false);
+        onPlaying(false);
+      }}
+      onStopped={() => {
+        onLoading(false);
+        onPlaying(false);
+      }}
     />
   );
 }

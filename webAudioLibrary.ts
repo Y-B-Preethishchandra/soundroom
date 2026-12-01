@@ -80,6 +80,36 @@ function runTransaction<T>(
   );
 }
 
+function runWriteTransaction(operation: (store: IDBObjectStore) => void): Promise<void> {
+  return openDatabase().then(
+    (database) =>
+      new Promise<void>((resolve, reject) => {
+        const transaction = database.transaction(STORE_NAME, 'readwrite');
+        const store = transaction.objectStore(STORE_NAME);
+        try {
+          operation(store);
+        } catch (error) {
+          transaction.abort();
+          reject(error);
+          database.close();
+          return;
+        }
+        transaction.oncomplete = () => {
+          database.close();
+          resolve();
+        };
+        transaction.onerror = () => {
+          database.close();
+          reject(transaction.error ?? new Error('Browser music storage transaction failed.'));
+        };
+        transaction.onabort = () => {
+          database.close();
+          reject(transaction.error ?? new Error('Browser music storage transaction was aborted.'));
+        };
+      }),
+  );
+}
+
 export function webTrackUri(id: string) {
   return `${WEB_TRACK_PREFIX}${id}`;
 }
@@ -98,10 +128,10 @@ export function isWebTrackUri(uri: string) {
 
 export async function saveWebAudio(id: string, audio: Blob) {
   try {
-    await runTransaction('readwrite', (store) => store.put(audio, id));
-    await runTransaction('readwrite', (store) =>
-      store.put({ size: audio.size, type: audio.type, kind: 'track' }, `${WEB_METADATA_PREFIX}${id}`),
-    );
+    await runWriteTransaction((store) => {
+      store.put(audio, id);
+      store.put({ size: audio.size, type: audio.type, kind: 'track' }, `${WEB_METADATA_PREFIX}${id}`);
+    });
   } catch (error) {
     throw describeIndexedDbError(error);
   }
@@ -109,10 +139,10 @@ export async function saveWebAudio(id: string, audio: Blob) {
 
 export async function saveWebArtwork(id: string, artwork: Blob) {
   try {
-    await runTransaction('readwrite', (store) => store.put(artwork, webArtworkUri(id)));
-    await runTransaction('readwrite', (store) =>
-      store.put({ size: artwork.size, type: artwork.type, kind: 'artwork' }, `${WEB_METADATA_PREFIX}artwork:${id}`),
-    );
+    await runWriteTransaction((store) => {
+      store.put(artwork, webArtworkUri(id));
+      store.put({ size: artwork.size, type: artwork.type, kind: 'artwork' }, `${WEB_METADATA_PREFIX}artwork:${id}`);
+    });
   } catch (error) {
     throw describeIndexedDbError(error);
   }
@@ -128,10 +158,10 @@ export async function loadWebArtwork(id: string): Promise<Blob | undefined> {
 
 export async function saveWebCustomArtwork(id: string, artwork: Blob) {
   try {
-    await runTransaction('readwrite', (store) => store.put(artwork, webCustomArtworkUri(id)));
-    await runTransaction('readwrite', (store) =>
-      store.put({ size: artwork.size, type: artwork.type, kind: 'custom-artwork' }, `${WEB_METADATA_PREFIX}custom-artwork:${id}`),
-    );
+    await runWriteTransaction((store) => {
+      store.put(artwork, webCustomArtworkUri(id));
+      store.put({ size: artwork.size, type: artwork.type, kind: 'custom-artwork' }, `${WEB_METADATA_PREFIX}custom-artwork:${id}`);
+    });
   } catch (error) {
     throw describeIndexedDbError(error);
   }
@@ -142,22 +172,20 @@ export async function loadWebCustomArtwork(id: string): Promise<Blob | undefined
 }
 
 export async function removeWebCustomArtwork(id: string) {
-  await runTransaction('readwrite', (store) => {
-    const request = store.delete(webCustomArtworkUri(id));
+  await runWriteTransaction((store) => {
+    store.delete(webCustomArtworkUri(id));
     store.delete(`${WEB_METADATA_PREFIX}custom-artwork:${id}`);
-    return request;
   });
 }
 
 export async function removeWebAudio(id: string) {
-  await runTransaction('readwrite', (store) => {
-    const request = store.delete(id);
+  await runWriteTransaction((store) => {
+    store.delete(id);
     store.delete(webArtworkUri(id));
     store.delete(webCustomArtworkUri(id));
     store.delete(`${WEB_METADATA_PREFIX}${id}`);
     store.delete(`${WEB_METADATA_PREFIX}artwork:${id}`);
     store.delete(`${WEB_METADATA_PREFIX}custom-artwork:${id}`);
-    return request;
   });
 }
 
@@ -166,23 +194,29 @@ export async function reconcileWebAudioLibrary(trackIds: string[]) {
     const validKeys = new Set(trackIds);
     const request = store.getAllKeys();
     request.onsuccess = () => {
+      const keySet = new Set(
+        request.result.filter((key): key is string => typeof key === 'string'),
+      );
+      const retainedTrackIds = new Set(
+        [...validKeys].filter((id) => keySet.has(id) && keySet.has(`${WEB_METADATA_PREFIX}${id}`)),
+      );
       for (const key of request.result) {
         if (typeof key !== 'string') continue;
-        const isTrackKey = validKeys.has(key);
+        const isTrackKey = retainedTrackIds.has(key);
         const isArtworkKey = key.startsWith('web-artwork:')
-          && validKeys.has(key.slice('web-artwork:'.length));
+          && retainedTrackIds.has(key.slice('web-artwork:'.length));
         const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
-          && validKeys.has(key.slice('web-custom-artwork:'.length));
+          && retainedTrackIds.has(key.slice('web-custom-artwork:'.length));
         const isMetadataKey = (() => {
           if (!key.startsWith(WEB_METADATA_PREFIX)) return false;
           const suffix = key.slice(WEB_METADATA_PREFIX.length);
           if (suffix.startsWith('artwork:')) {
-            return validKeys.has(suffix.slice('artwork:'.length));
+            return retainedTrackIds.has(suffix.slice('artwork:'.length));
           }
           if (suffix.startsWith('custom-artwork:')) {
-            return validKeys.has(suffix.slice('custom-artwork:'.length));
+            return retainedTrackIds.has(suffix.slice('custom-artwork:'.length));
           }
-          return validKeys.has(suffix);
+          return retainedTrackIds.has(suffix);
         })();
         if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey && !isMetadataKey) store.delete(key);
       }

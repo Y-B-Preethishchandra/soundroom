@@ -50,7 +50,7 @@ function repeatAllPreviousIndex(queueLength, currentIndex) {
 }
 
 function classifyAudioError(error) {
-  if (typeof error !== 'object' || error === null) return 'unsupported';
+  if (typeof error !== 'object' || error === null) return 'missing';
   const message = `${error.message ?? ''} ${error.name ?? ''}`.toLocaleLowerCase();
   if (/permission|denied|secure|authorization|eacces|unauthorized/.test(message)) {
     return 'permission';

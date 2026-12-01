@@ -85,6 +85,9 @@ export function validateHttpUrl(value: string): string {
 
 export function validateStreamUrl(value: string): string {
   let parsed: URL;
+  if (/[\u0000-\u0020\u007f]/.test(value)) {
+    throw new Error("Stream URLs cannot contain spaces or control characters.");
+  }
   try {
     parsed = new URL(value.trim());
   } catch {
@@ -185,9 +188,8 @@ export function parseM3uEntries(
     }
 
     if (line.startsWith("#")) {
-      if (!/^#EXTVLCOPT(?::|=)/i.test(line)) {
-        markPendingInvalid("Missing stream URL before an unsupported playlist field.");
-      }
+      // Metadata and transport directives may appear between EXTINF and the URL.
+      // They do not invalidate the pending channel.
       continue;
     }
     if (!pending) continue;

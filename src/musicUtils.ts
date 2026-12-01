@@ -63,6 +63,10 @@ export function epochTime(): number {
 export function isTrack(value: unknown): value is Track {
   if (typeof value !== 'object' || value === null) return false;
   const track = value as Partial<Track>;
+  const finiteNonNegative = (item: unknown) =>
+    typeof item === 'number' && Number.isFinite(item) && item >= 0;
+  const optionalFiniteNonNegative = (item: unknown) =>
+    item === undefined || finiteNonNegative(item);
   return (
     typeof track.id === 'string' &&
     typeof track.uri === 'string' &&
@@ -76,31 +80,31 @@ export function isTrack(value: unknown): value is Track {
       track.unavailableReason === 'unsupported') &&
     (track.artworkUri === undefined || typeof track.artworkUri === 'string') &&
     (track.customArtworkUri === undefined || typeof track.customArtworkUri === 'string') &&
-    (track.duration === undefined || typeof track.duration === 'number') &&
+    optionalFiniteNonNegative(track.duration) &&
     (track.lyrics === undefined || typeof track.lyrics === 'string') &&
-    (track.playCount === undefined || typeof track.playCount === 'number') &&
-    (track.lastPlayedAt === undefined || typeof track.lastPlayedAt === 'number') &&
-    (track.listeningSeconds === undefined || typeof track.listeningSeconds === 'number') &&
+    optionalFiniteNonNegative(track.playCount) &&
+    optionalFiniteNonNegative(track.lastPlayedAt) &&
+    optionalFiniteNonNegative(track.listeningSeconds) &&
     (track.dailyListening === undefined ||
       (typeof track.dailyListening === 'object' &&
         track.dailyListening !== null &&
-        Object.values(track.dailyListening).every((seconds) => typeof seconds === 'number'))) &&
-    (track.completedCount === undefined || typeof track.completedCount === 'number') &&
-    (track.skippedCount === undefined || typeof track.skippedCount === 'number') &&
-    (track.firstPlayedAt === undefined || typeof track.firstPlayedAt === 'number') &&
+        Object.values(track.dailyListening).every(finiteNonNegative))) &&
+    optionalFiniteNonNegative(track.completedCount) &&
+    optionalFiniteNonNegative(track.skippedCount) &&
+    optionalFiniteNonNegative(track.firstPlayedAt) &&
     (track.metadata === undefined ||
       (typeof track.metadata === 'object' &&
         track.metadata !== null &&
         Object.values(track.metadata).every((item) => typeof item === 'string'))) &&
-    (track.metadataVersion === undefined || typeof track.metadataVersion === 'number') &&
+    optionalFiniteNonNegative(track.metadataVersion) &&
     (track.album === undefined || typeof track.album === 'string') &&
     (track.albumArtist === undefined || typeof track.albumArtist === 'string') &&
     (track.composer === undefined || typeof track.composer === 'string') &&
     (track.genre === undefined || typeof track.genre === 'string') &&
     (track.year === undefined || typeof track.year === 'string') &&
-    (track.bpm === undefined || typeof track.bpm === 'number') &&
-    (track.trackNumber === undefined || typeof track.trackNumber === 'number') &&
-    (track.discNumber === undefined || typeof track.discNumber === 'number') &&
+    (track.bpm === undefined || (finiteNonNegative(track.bpm) && track.bpm <= 300)) &&
+    (track.trackNumber === undefined || (Number.isInteger(track.trackNumber) && track.trackNumber > 0 && track.trackNumber <= 999)) &&
+    (track.discNumber === undefined || (Number.isInteger(track.discNumber) && track.discNumber > 0 && track.discNumber <= 999)) &&
     (track.comments === undefined || typeof track.comments === 'string') &&
     (track.metadataOverrides === undefined ||
       (typeof track.metadataOverrides === 'object' &&
@@ -197,10 +201,10 @@ export function trackSortValue(track: Track, sortMode: SortMode): string {
     case 'composer': return track.composer ?? '';
     case 'genre':
       return track.aiTags?.find((tag) => tag.category === 'genre')?.label ?? track.genre ?? '';
-    case 'year': return track.metadata?.Date ?? '';
-    case 'track': return track.metadata?.Track ?? '';
-    case 'disc': return track.metadata?.Disc ?? '';
-    case 'bpm': return track.metadata?.BPM ?? '';
+    case 'year': return track.year ?? track.metadata?.Date ?? '';
+    case 'track': return track.trackNumber?.toString() ?? track.metadata?.Track ?? '';
+    case 'disc': return track.discNumber?.toString() ?? track.metadata?.Disc ?? '';
+    case 'bpm': return track.bpm?.toString() ?? track.metadata?.BPM ?? '';
     case 'dateAdded': return '';
     default: return track.metadata?.[sortMode] ?? '';
   }

@@ -123,19 +123,12 @@ async function loadPlaylist(
     const contents = await fetchText(source.url, source.name);
     const parsed = await parseM3uParallel(contents, source.id, source.url);
     return {
-      source: { ...source, cachedContents: contents, cachedAt: Date.now() },
-      ...parsed,
-    };
-  }
-
-  if (source.contents !== undefined) {
-    const parsed = await parseM3uParallel(
-      source.contents,
-      source.id,
-      source.url,
-    );
-    return {
-      source,
+      source: {
+        ...source,
+        contents: undefined,
+        cachedContents: contents,
+        cachedAt: Date.now(),
+      },
       ...parsed,
     };
   }
@@ -143,6 +136,15 @@ async function loadPlaylist(
   if (!refresh && source.cachedContents !== undefined) {
     const parsed = await parseM3uParallel(
       source.cachedContents,
+      source.id,
+      source.url,
+    );
+    return { source, ...parsed };
+  }
+
+  if (source.contents !== undefined) {
+    const parsed = await parseM3uParallel(
+      source.contents,
       source.id,
       source.url,
     );
@@ -171,13 +173,14 @@ async function loadGuide(
   if (refresh && source.url) {
     const contents = await fetchText(source.url, source.name);
     return {
-      source: { ...source, cachedContents: contents, cachedAt: Date.now() },
+      source: {
+        ...source,
+        contents: undefined,
+        cachedContents: contents,
+        cachedAt: Date.now(),
+      },
       ...parseXmltv(contents, source.id),
     };
-  }
-
-  if (source.contents !== undefined) {
-    return { source, ...parseXmltv(source.contents, source.id) };
   }
 
   if (!refresh && source.cachedContents !== undefined) {
@@ -185,6 +188,9 @@ async function loadGuide(
       source,
       ...parseXmltv(source.cachedContents, source.id),
     };
+  }
+  if (source.contents !== undefined) {
+    return { source, ...parseXmltv(source.contents, source.id) };
   }
 
   if (!source.url) {
@@ -438,6 +444,7 @@ export default function IPTVScreen({
   const retryAttemptRef = useRef(0);
   const streamIndexRef = useRef(0);
   const qualityLimitIndexRef = useRef(0);
+  const nativeLoadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeStreamUrlRef = useRef<string | null>(null);
   const sourceLoadingRef = useRef(false);
   const loadedSourceKeyRef = useRef<string | null>(null);
@@ -452,6 +459,8 @@ export default function IPTVScreen({
       player.timeUpdateEventInterval = 0;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
+      if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+      nativeLoadingTimerRef.current = null;
     };
 
     if (!active || isCasting) {
@@ -548,11 +557,45 @@ export default function IPTVScreen({
 
     if (status === "loading") {
       sourceLoadingRef.current = true;
+      if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+      nativeLoadingTimerRef.current = setTimeout(() => {
+        nativeLoadingTimerRef.current = null;
+        setIsRetrying(false);
+        setRecoveryMessage("The stream did not respond. Trying another source…");
+        const streamUrls = [
+          selectedChannel.url,
+          ...(selectedChannel.fallbackUrls ?? []),
+        ];
+        const nextIndex = Math.min(streamIndexRef.current + 1, streamUrls.length - 1);
+        if (nextIndex > streamIndexRef.current && nextIndex < streamUrls.length) {
+          streamIndexRef.current = nextIndex;
+          activeStreamUrlRef.current = streamUrls[nextIndex];
+          if (!isNativePlayerUrl(streamUrls[nextIndex])) {
+            setVlcPlayback({ channelId: selectedChannel.id, url: streamUrls[nextIndex] });
+            setVlcError("");
+            setVlcIsLoading(true);
+            setVlcIsPlaying(true);
+          } else {
+            player.replace(streamUrls[nextIndex]);
+            player.play();
+          }
+        } else {
+          setVlcPlayback({
+            channelId: selectedChannel.id,
+            url: activeStreamUrlRef.current ?? selectedChannel.url,
+          });
+          setVlcError("");
+          setVlcIsLoading(true);
+          setVlcIsPlaying(true);
+        }
+      }, REQUEST_TIMEOUT_MS);
       return;
     }
 
     if (status === "readyToPlay") {
       sourceLoadingRef.current = true;
+      if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+      nativeLoadingTimerRef.current = null;
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
       retryAttemptRef.current = 0;
@@ -562,6 +605,9 @@ export default function IPTVScreen({
     }
 
     if (status !== "error" || !sourceLoadingRef.current) return;
+
+    if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+    nativeLoadingTimerRef.current = null;
 
     setIsRetrying(false);
     if (retryTimerRef.current) {
@@ -723,12 +769,43 @@ export default function IPTVScreen({
     setError(message);
   }, []);
   const onVlcError = useCallback((message: string) => {
+    if (!selectedChannel) {
+      setVlcError(message);
+      setRecoveryMessage(message);
+      setVlcIsPlaying(false);
+      setVlcIsLoading(false);
+      setIsRetrying(false);
+      return;
+    }
+    const candidates = [
+      selectedChannel.url,
+      ...(selectedChannel.fallbackUrls ?? []),
+    ];
+    const currentUrl =
+      vlcPlayback?.channelId === selectedChannel.id
+        ? vlcPlayback.url
+        : selectedChannel.url;
+    const currentIndex = candidates.indexOf(currentUrl);
+    const nextIndex = currentIndex >= 0 ? currentIndex + 1 : 1;
+    if (nextIndex < candidates.length) {
+      const nextUrl = candidates[nextIndex];
+      streamIndexRef.current = nextIndex;
+      activeStreamUrlRef.current = nextUrl;
+      setVlcPlayback({ channelId: selectedChannel.id, url: nextUrl });
+      setVlcRetryKey((current) => current + 1);
+      setVlcError("");
+      setVlcIsPlaying(true);
+      setVlcIsLoading(true);
+      setRecoveryMessage(`Trying backup stream ${nextIndex + 1} of ${candidates.length} with VLC…`);
+      setIsRetrying(true);
+      return;
+    }
     setVlcError(message);
     setRecoveryMessage(message);
     setVlcIsPlaying(false);
     setVlcIsLoading(false);
     setIsRetrying(false);
-  }, []);
+  }, [selectedChannel, vlcPlayback]);
   const onVlcLoading = useCallback((loading: boolean) => {
     setVlcIsLoading(loading);
     if (!loading) setIsRetrying(false);
@@ -956,10 +1033,26 @@ export default function IPTVScreen({
         if (cancelled) return;
         sourcesRef.current = restoredSources;
         guideSourcesRef.current = restoredGuides;
-        settingsRef.current = restoredSettings;
+        const restoredLoadedChannelIds = new Set(
+          cachedPlaylists.flatMap((loaded) => loaded.channels.map((channel) => channel.id)),
+        );
+        const normalizedSettings: PlayerSettings = {
+          ...restoredSettings,
+          activeSourceId:
+            restoredSettings.activeSourceId === "all" ||
+            restoredSources.some((source) => source.id === restoredSettings.activeSourceId)
+              ? restoredSettings.activeSourceId
+              : "all",
+          selectedChannelId:
+            restoredSettings.selectedChannelId &&
+            restoredLoadedChannelIds.has(restoredSettings.selectedChannelId)
+              ? restoredSettings.selectedChannelId
+              : null,
+        };
+        settingsRef.current = normalizedSettings;
         setSources(restoredSources);
         setGuideSources(restoredGuides);
-        onSettingsChange(restoredSettings);
+        onSettingsChange(normalizedSettings);
         setLoadedSources(cachedPlaylists);
         setLoadedGuides(cachedGuides);
         setError(cacheFailures.join(" "));
@@ -994,6 +1087,11 @@ export default function IPTVScreen({
           sourceType === "playlist"
             ? "Enter a playlist URL or paste M3U playlist text."
             : "Enter a guide URL or paste XMLTV content.",
+        );
+      }
+      if (url && contents) {
+        throw new Error(
+          `Choose either a ${sourceType === "playlist" ? "playlist" : "guide"} URL or pasted content, not both.`,
         );
       }
 
@@ -1077,7 +1175,10 @@ export default function IPTVScreen({
       if (settingsRef.current.activeSourceId === source.id) {
         selectSource("all");
       }
-      if (settingsRef.current.selectedChannelId?.startsWith(`${source.id}-`)) {
+      const selectedChannel = allChannels.find((channel) =>
+        channel.id === settingsRef.current.selectedChannelId
+      );
+      if (selectedChannel?.sourceId === source.id) {
         updateSettings({ selectedChannelId: null });
       }
       setNotice(`Removed ${source.name}.`);

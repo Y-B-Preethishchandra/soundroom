@@ -84,7 +84,7 @@ export function AudioHost({
         key="audio-slot-b"
         autoPlay={false}
         context={audioContext ?? undefined}
-        loop={false}
+        loop={isRepeating}
         onEnded={() => {
           if (activeSlot === 'b') onEnded(track.id);
         }}

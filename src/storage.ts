@@ -57,13 +57,16 @@ function isOptionalTimestamp(value: unknown): value is number | undefined {
 }
 
 function validSource(value: unknown): value is PlaylistSource {
-  return isRecord(value) &&
-    isNonEmptyString(value.id) &&
-    isNonEmptyString(value.name) &&
-    isOptionalHttpUrl(value.url) &&
-    isOptionalString(value.contents) &&
-    isOptionalString(value.cachedContents) &&
-    isOptionalTimestamp(value.cachedAt);
+  if (!isRecord(value) ||
+    !isNonEmptyString(value.id) ||
+    !isNonEmptyString(value.name) ||
+    !isOptionalHttpUrl(value.url) ||
+    !isOptionalString(value.contents) ||
+    !isOptionalString(value.cachedContents) ||
+    !isOptionalTimestamp(value.cachedAt)) return false;
+  // Legacy URL sources may contain both fields; URL/cache precedence is
+  // normalized at load time instead of discarding the whole source.
+  return true;
 }
 
 function validGuide(value: unknown): value is GuideSource {

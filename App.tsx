@@ -490,6 +490,7 @@ function MusicPlayer() {
     playbackQueueRef.current = playbackQueue;
   }, [playbackQueue]);
 
+
   useEffect(() => {
     audioRef.current =
       activeAudioSlot === 'a' ? audioRefA.current : audioRefB.current;
@@ -499,16 +500,25 @@ function MusicPlayer() {
     let timeout: ReturnType<typeof setTimeout> | null = null;
     if (!gaplessPlayback && crossfadeSeconds === 0) {
       timeout = setTimeout(() => setIncomingTrack(null), 0);
-    } else if (isRepeating || isRepeatAll || !currentTrack) {
+    } else if (isRepeating || !currentTrack) {
       timeout = setTimeout(() => setIncomingTrack(null), 0);
     } else {
       const currentIndex = playbackQueueRef.current.findIndex(
         (track) => track.id === currentTrack.id,
       );
-      const nextTrack =
-        currentIndex >= 0
-          ? playbackQueueRef.current[currentIndex + 1]
-          : undefined;
+      let nextTrack: Track | undefined;
+      if (currentIndex >= 0) {
+        const nextIndex =
+          currentIndex + 1 < playbackQueueRef.current.length
+            ? currentIndex + 1
+            : isRepeatAll
+              ? 0
+              : undefined;
+        nextTrack =
+          nextIndex !== undefined
+            ? playbackQueueRef.current[nextIndex]
+            : undefined;
+      }
       timeout = setTimeout(
         () => setIncomingTrack(
           nextTrack?.unavailable !== true ? nextTrack ?? null : null,
@@ -727,7 +737,7 @@ function MusicPlayer() {
         const pending = pendingEntries.find(([trackId]) => trackId === track.id)?.[1] ?? 0;
         if (pending <= 0) return track;
         const date = new Date();
-        const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+        const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
         const dailyListening = {
           ...(track.dailyListening ?? {}),
           [day]: ((track.dailyListening ?? {})[day] ?? 0) + pending,
@@ -1880,6 +1890,13 @@ function MusicPlayer() {
     const updatedQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
     playbackQueueRef.current = updatedQueue;
     setPlaybackQueue(updatedQueue);
+    if (crossfadeIntervalRef.current !== null) {
+      clearInterval(crossfadeIntervalRef.current);
+      crossfadeIntervalRef.current = null;
+    }
+    crossfadeTriggeredRef.current = false;
+    crossfadeIncomingRef.current = false;
+    setIncomingTrack(null);
     if (currentTrack?.id !== track.id) return;
 
     if (updatedQueue.length > 0) {
@@ -2082,7 +2099,7 @@ function MusicPlayer() {
             currentTracks.map((track) => {
               if (track.id !== trackId) return track;
               const date = new Date();
-              const day = `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
+              const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
               const dailyListening = {
                 ...(track.dailyListening ?? {}),
                 [day]: ((track.dailyListening ?? {})[day] ?? 0) + secondsToPersist,
@@ -2103,15 +2120,20 @@ function MusicPlayer() {
           crossfadeSeconds > 0 &&
           !crossfadeTriggeredRef.current &&
           status.duration - status.currentTime <= crossfadeSeconds &&
-          !isRepeating &&
-          !isRepeatAll
+          !isRepeating
         ) {
           const currentIndex = playbackQueueRef.current.findIndex(
             (item) => item.id === trackId,
           );
           const nextTrack =
             currentIndex >= 0
-              ? playbackQueueRef.current[currentIndex + 1]
+              ? playbackQueueRef.current[
+                  currentIndex + 1 < playbackQueueRef.current.length
+                    ? currentIndex + 1
+                    : isRepeatAll
+                      ? 0
+                      : -1
+                ]
               : undefined;
           if (
             !nextTrack ||
@@ -3668,12 +3690,20 @@ function MusicPlayer() {
       const unsupported: string[] = [];
       for (const entry of entries) {
         const normalizedEntry = entry.toLocaleLowerCase();
-        const match = tracks.find((track) =>
-          track.sourceUri?.toLocaleLowerCase() === normalizedEntry ||
-          track.uri.toLocaleLowerCase() === normalizedEntry ||
-          track.fileName.toLocaleLowerCase() === normalizedEntry ||
-          track.fileName.toLocaleLowerCase().includes(normalizedEntry.split('/').pop() ?? ''),
-        );
+        const entryName = normalizedEntry.split('/').pop() ?? normalizedEntry;
+        const match =
+          tracks.find((track) =>
+            track.sourceUri?.toLocaleLowerCase() === normalizedEntry
+          ) ??
+          tracks.find((track) =>
+            track.uri.toLocaleLowerCase() === normalizedEntry
+          ) ??
+          tracks.find((track) =>
+            track.fileName.toLocaleLowerCase() === normalizedEntry
+          ) ??
+          tracks.find((track) =>
+            track.fileName.toLocaleLowerCase() === entryName
+          );
         if (match) {
           if (matchedIds.includes(match.id)) {
             duplicates.push(entry);
@@ -3798,11 +3828,21 @@ function MusicPlayer() {
         const keeperFromQueue = nextQueue.find((track) => track.id === keeper.id);
         if (keeperFromQueue) {
           if (playback.playing) {
+            restoredPositionRef.current = playback.currentTime;
             playTrack(keeperFromQueue, nextQueue);
           } else {
             setCurrentTrack(keeperFromQueue);
             currentTrackIdRef.current = keeperFromQueue.id;
-            setPlayback({ currentTime: 0, duration: keeperFromQueue.duration ?? 0, playing: false });
+            const restoredPosition = reviewHelpers.boundedRestoredPosition(
+              playback.currentTime,
+              keeperFromQueue.duration,
+            );
+            restoredPositionRef.current = restoredPosition;
+            setPlayback({
+              currentTime: restoredPosition,
+              duration: keeperFromQueue.duration ?? 0,
+              playing: false,
+            });
           }
         } else {
           audioRef.current?.pause();

@@ -205,3 +205,26 @@ test("M3U parser ignores VLC options between EXTINF metadata and the stream", ()
   assert.equal(channel.name, "Example");
   assert.equal(channel.url, "https://example.com/live.m3u8");
 });
+
+test("M3U parser preserves EXTINF across provider directives", () => {
+  const [channel] = parseM3u(
+    '#EXTM3U\n#EXTINF:-1 tvg-id="example" group-title="News",Example\n#KODIPROP:inputstreamaddon=inputstream.adaptive\n#EXTHTTP:{"User-Agent":"test"}\nhttps://example.com/live.m3u8',
+    "source-1",
+  );
+  assert.equal(channel.name, "Example");
+  assert.equal(channel.tvgId, "example");
+  assert.equal(channel.url, "https://example.com/live.m3u8");
+});
+
+test("M3U chunk splitting falls back for playlists without EXTINF", () => {
+  assert.deepEqual(splitM3uIntoChunks("#EXTM3U\nhttps://example.com/live.m3u8\n"), []);
+});
+
+test("XMLTV guide accepts colonized timezone offsets", () => {
+  const guide = parseXmltv(
+    '<tv><channel id="news"><display-name>News</display-name></channel><programme channel="news" start="20261201160000 +05:30" stop="20261201170000 +05:30"><title>Evening News</title></programme></tv>',
+    "guide-1",
+  );
+  assert.equal(guide.programmes.length, 1);
+  assert.equal(guide.programmes[0].title, "Evening News");
+});
