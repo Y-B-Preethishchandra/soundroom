@@ -6,6 +6,7 @@ export type GuideSource = {
   url?: string;
   contents?: string;
   cachedContents?: string;
+  cachedAt?: number;
 };
 
 export type GuideChannel = {
@@ -55,7 +56,7 @@ export function guideChannelMatches(
     ? normalizeIdentity(playlistChannel.tvgId)
     : "";
   const guideId = normalizeIdentity(guideChannel.id);
-  if (playlistId && playlistId === guideId) return true;
+  if (playlistId && guideId) return playlistId === guideId;
   const playlistNames = new Set(identityVariants(playlistChannel.name));
   return identityVariants(guideChannel.name).some((name) =>
     playlistNames.has(name)

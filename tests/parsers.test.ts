@@ -6,7 +6,7 @@ import {
   getChannelMetadataOptions,
 } from "../src/channelFilters";
 import { guideChannelMatches, normalizeGuideIdentity, parseXmltv } from "../src/guide";
-import { parseM3u } from "../src/playlist";
+import { parseM3u, parseM3uWithDiagnostics } from "../src/playlist";
 
 test("M3U parsing handles BOM, CRLF, relative URLs, and stable identities", () => {
   const contents = "\uFEFF#EXTM3U\r\n" +
@@ -19,10 +19,47 @@ test("M3U parsing handles BOM, CRLF, relative URLs, and stable identities", () =
   assert.notEqual(first[0].id, "source-1-0");
 });
 
-test("M3U parsing rejects non-HTTP stream URLs", () => {
+test("M3U parsing rejects unsupported stream URLs when no valid channel remains", () => {
   assert.throws(
     () => parseM3u('#EXTINF:-1,Channel\njavascript:alert(1)', "source-1"),
   );
+});
+
+test("M3U parsing reports skipped unsupported streams", () => {
+  const parsed = parseM3uWithDiagnostics(
+    '#EXTINF:-1,Unsupported Channel\njavascript:alert(1)\n' +
+      '#EXTINF:-1,Example News\nhttps://example.com/news.m3u8',
+    "source-1",
+  );
+
+  assert.equal(parsed.channels.length, 1);
+  assert.equal(parsed.skippedStreams, 1);
+});
+
+test("M3U parsing retains SRT streams for VLC playback", () => {
+  const parsed = parseM3uWithDiagnostics(
+    '#EXTINF:-1,Advocate Broadcasting Network\nsrt://102.89.119.176:4001',
+    "source-1",
+  );
+
+  assert.equal(parsed.channels.length, 1);
+  assert.equal(parsed.channels[0].name, "Advocate Broadcasting Network");
+  assert.equal(parsed.channels[0].url, "srt://102.89.119.176:4001");
+  assert.equal(parsed.skippedStreams, 0);
+});
+
+test("M3U parsing retains RTMP streams for VLC playback", () => {
+  const parsed = parseM3uWithDiagnostics(
+    "#EXTINF:-1,Example RTMP\nrtmp://stream.example.com/live/channel",
+    "source-1",
+  );
+
+  assert.equal(parsed.channels.length, 1);
+  assert.equal(
+    parsed.channels[0].url,
+    "rtmp://stream.example.com/live/channel",
+  );
+  assert.equal(parsed.skippedStreams, 0);
 });
 
 test("M3U parsing retains channel country and language attributes", () => {
@@ -104,4 +141,20 @@ test("XMLTV guide matching normalizes names and IDs", () => {
   assert.equal(guideChannelMatches({ name: "Example News | HD" }, guide.channels[0]), true);
   assert.equal(guideChannelMatches({ name: "Example News" }, guide.channels[0]), true);
   assert.equal(guideChannelMatches({ name: "Other", tvgId: "NEWS HD" }, guide.channels[0]), true);
+});
+
+test("M3U fallback identities include the source and tvg id", () => {
+  const playlist = '#EXTM3U\n#EXTINF:-1 tvg-id="news" group-title="News",News\nhttps://example.com/1.m3u8\n';
+  const first = parseM3u(playlist, "source-a");
+  const second = parseM3u(playlist, "source-b");
+  assert.notEqual(first[0].id, second[0].id);
+});
+
+test("M3U parser ignores VLC options between EXTINF metadata and the stream", () => {
+  const [channel] = parseM3u(
+    '#EXTINF:-1,Example\n#EXTVLCOPT:http-referrer=https://example.com\nhttps://example.com/live.m3u8',
+    "source-1",
+  );
+  assert.equal(channel.name, "Example");
+  assert.equal(channel.url, "https://example.com/live.m3u8");
 });

@@ -14,7 +14,8 @@
         "dark": "./assets/icon-dark.png"
       },
       "infoPlist": {
-        "ITSAppUsesNonExemptEncryption": false
+        "ITSAppUsesNonExemptEncryption": false,
+        "NSLocalNetworkUsageDescription": "WaveDeck connects to media streams from playlists you add, including streams on your local network."
       }
     },
     "android": {
@@ -77,6 +78,17 @@
           "receiverAppId": "CC1AD845",
           "androidPlayServicesCastFrameworkVersion": "22.3.1",
           "iosStartDiscoveryAfterFirstTapOnCastButton": true
+        }
+      ],
+      [
+        "react-native-vlc-media-player",
+        {
+          "ios": {
+            "includeVLCKit": false
+          },
+          "android": {
+            "legacyJetifier": false
+          }
         }
       ]
     ],

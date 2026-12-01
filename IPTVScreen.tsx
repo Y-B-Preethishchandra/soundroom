@@ -23,9 +23,11 @@ import {
 } from "react-native";
 import IPTVCastControls from "./IPTVCastControls";
 import Pressable from "./src/TVFocusablePressable";
+import VlcStreamPlayer from "./src/components/VlcStreamPlayer";
 import {
   type Channel,
   parseM3u,
+  parseM3uWithDiagnostics,
   type PlaylistSource,
   validateHttpUrl,
 } from "./src/playlist";
@@ -80,6 +82,7 @@ const QUALITY_LIMITS = [
 type LoadedSource = {
   source: PlaylistSource;
   channels: Channel[];
+  skippedStreams?: number;
 };
 
 type LoadedGuide = {
@@ -89,6 +92,10 @@ type LoadedGuide = {
 };
 
 type ChannelFilterPicker = ChannelMetadataField | "playlist";
+
+function isNativePlayerUrl(url: string): boolean {
+  return url.startsWith("http://") || url.startsWith("https://");
+}
 
 async function fetchText(url: string, name: string): Promise<string> {
   const controller = new AbortController();
@@ -113,17 +120,36 @@ async function loadPlaylist(
   source: PlaylistSource,
   refresh = false,
 ): Promise<LoadedSource> {
+  if (refresh && source.url) {
+    const contents = await fetchText(source.url, source.name);
+    const parsed = parseM3uWithDiagnostics(contents, source.id, source.url);
+    return {
+      source: { ...source, cachedContents: contents, cachedAt: Date.now() },
+      ...parsed,
+    };
+  }
+
   if (source.contents !== undefined) {
+    const parsed = parseM3uWithDiagnostics(
+      source.contents,
+      source.id,
+      source.url,
+    );
     return {
       source,
-      channels: parseM3u(source.contents, source.id, source.url),
+      ...parsed,
     };
   }
 
   if (!refresh && source.cachedContents !== undefined) {
+    const parsed = parseM3uWithDiagnostics(
+      source.cachedContents,
+      source.id,
+      source.url,
+    );
     return {
       source,
-      channels: parseM3u(source.cachedContents, source.id, source.url),
+      ...parsed,
     };
   }
 
@@ -132,9 +158,10 @@ async function loadPlaylist(
   }
 
   const contents = await fetchText(source.url, source.name);
+  const parsed = parseM3uWithDiagnostics(contents, source.id, source.url);
   return {
-    source: { ...source, cachedContents: contents },
-    channels: parseM3u(contents, source.id, source.url),
+    source: { ...source, cachedContents: contents, cachedAt: Date.now() },
+    ...parsed,
   };
 }
 
@@ -142,6 +169,14 @@ async function loadGuide(
   source: GuideSource,
   refresh = false,
 ): Promise<LoadedGuide> {
+  if (refresh && source.url) {
+    const contents = await fetchText(source.url, source.name);
+    return {
+      source: { ...source, cachedContents: contents, cachedAt: Date.now() },
+      ...parseXmltv(contents, source.id),
+    };
+  }
+
   if (source.contents !== undefined) {
     return { source, ...parseXmltv(source.contents, source.id) };
   }
@@ -159,7 +194,7 @@ async function loadGuide(
 
   const contents = await fetchText(source.url, source.name);
   return {
-    source: { ...source, cachedContents: contents },
+    source: { ...source, cachedContents: contents, cachedAt: Date.now() },
     ...parseXmltv(contents, source.id),
   };
 }
@@ -226,6 +261,13 @@ export default function IPTVScreen({
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCasting, setIsCasting] = useState(false);
+  const [vlcPlayback, setVlcPlayback] = useState<
+    { channelId: string; url: string } | null
+  >(null);
+  const [vlcIsPlaying, setVlcIsPlaying] = useState(false);
+  const [vlcIsLoading, setVlcIsLoading] = useState(false);
+  const [vlcError, setVlcError] = useState("");
+  const [vlcRetryKey, setVlcRetryKey] = useState(0);
   const { width } = useWindowDimensions();
   const isCompact = width < 850;
   const colors = useMemo(() => {
@@ -323,6 +365,18 @@ export default function IPTVScreen({
   const selectedChannel =
     allChannels.find((channel) => channel.id === settings.selectedChannelId) ??
       null;
+  const isUsingVlc = Boolean(
+    selectedChannel &&
+      (!isNativePlayerUrl(selectedChannel.url) ||
+        vlcPlayback?.channelId === selectedChannel.id),
+  );
+  const vlcStreamUrl = selectedChannel
+    ? vlcPlayback?.channelId === selectedChannel.id
+      ? vlcPlayback.url
+      : !isNativePlayerUrl(selectedChannel.url)
+      ? selectedChannel.url
+      : null
+    : null;
   const selectedSourceKey = selectedChannel
     ? JSON.stringify([
       selectedChannel.id,
@@ -357,7 +411,7 @@ export default function IPTVScreen({
   const { status, error: playbackError } = useEvent(player, "statusChange", {
     status: player.status,
   });
-  const { isPlaying } = useEvent(player, "playingChange", {
+  const { isPlaying: nativeIsPlaying } = useEvent(player, "playingChange", {
     isPlaying: player.playing,
   });
   const { playbackRate } = useEvent(player, "playbackRateChange", {
@@ -377,6 +431,7 @@ export default function IPTVScreen({
   const { subtitleTrack } = useEvent(player, "subtitleTrackChange", {
     subtitleTrack: player.subtitleTrack,
   });
+  const isPlaying = isUsingVlc ? vlcIsPlaying : nativeIsPlaying;
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const retryAttemptRef = useRef(0);
   const streamIndexRef = useRef(0);
@@ -387,25 +442,38 @@ export default function IPTVScreen({
 
   useEffect(() => {
     player.timeUpdateEventInterval =
-      active && !isCasting && selectedChannel ? 1 : 0;
+      active && !isCasting && selectedChannel && !isUsingVlc ? 1 : 0;
+    const cleanup = () => {
+      player.timeUpdateEventInterval = 0;
+      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    };
+
     if (!active || isCasting) {
       if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
       retryTimerRef.current = null;
       setIsRetrying(false);
       player.pause();
-      return;
+      return cleanup;
     }
 
     if (!selectedChannel) {
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = null;
       player.pause();
-      return;
+      return cleanup;
     }
 
     if (loadedSourceKeyRef.current === selectedSourceKey) {
-      player.play();
-      return;
+      if (
+        isNativePlayerUrl(selectedChannel.url) &&
+        vlcPlayback?.channelId !== selectedChannel.id
+      ) {
+        player.play();
+      } else {
+        player.pause();
+      }
+      return cleanup;
     }
 
     setPlayerMenu(null);
@@ -419,6 +487,20 @@ export default function IPTVScreen({
     setIsRetrying(false);
     loadedSourceKeyRef.current = selectedSourceKey;
     activeStreamUrlRef.current = selectedChannel.url;
+    setVlcError("");
+    setVlcIsPlaying(false);
+    setVlcIsLoading(false);
+    setVlcPlayback(null);
+    if (!isNativePlayerUrl(selectedChannel.url)) {
+      setVlcPlayback({
+        channelId: selectedChannel.id,
+        url: selectedChannel.url,
+      });
+      setVlcIsPlaying(true);
+      setVlcIsLoading(true);
+      player.pause();
+      return cleanup;
+    }
     if (Platform.OS === "ios") player.allowsExternalPlayback = true;
     if (Platform.OS !== "web") player.maxResolution = null;
     if (Platform.OS !== "web") {
@@ -432,21 +514,19 @@ export default function IPTVScreen({
     }
     player.replace(selectedChannel.url);
     player.play();
-    return () => {
-      player.timeUpdateEventInterval = 0;
-      if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
-      retryTimerRef.current = null;
-    };
+    return cleanup;
   }, [
     player,
     active,
     isCasting,
+    isUsingVlc,
     selectedChannel,
     selectedSourceKey,
+    vlcPlayback,
   ]);
 
   useEffect(() => {
-    if (!active || isCasting || !selectedChannel) return;
+    if (!active || isCasting || !selectedChannel || isUsingVlc) return;
 
     if (status === "loading") {
       sourceLoadingRef.current = true;
@@ -484,12 +564,11 @@ export default function IPTVScreen({
 
     if (retryAttemptRef.current < MAX_RETRIES_PER_STREAM) {
       retryAttemptRef.current += 1;
-      qualityLimitIndexRef.current = Math.min(
+      const nextQualityIndex = Math.min(
         qualityLimitIndexRef.current + 1,
         QUALITY_LIMITS.length - 1,
       );
-      const qualityLimit = QUALITY_LIMITS[qualityLimitIndexRef.current];
-      if (Platform.OS !== "web") player.maxResolution = qualityLimit;
+      const qualityLimit = QUALITY_LIMITS[nextQualityIndex];
       const delay = RETRY_BASE_DELAY_MS * 2 ** (retryAttemptRef.current - 1);
       let qualityMessage = "";
       if (Platform.OS === "web") {
@@ -504,6 +583,11 @@ export default function IPTVScreen({
       );
       retryTimerRef.current = setTimeout(() => {
         retryTimerRef.current = null;
+        qualityLimitIndexRef.current = nextQualityIndex;
+        const appliedQualityLimit = QUALITY_LIMITS[nextQualityIndex];
+        if (Platform.OS !== "web") {
+          player.maxResolution = appliedQualityLimit;
+        }
         setIsRetrying(true);
         if (activeStreamUrlRef.current) {
           player.replace(activeStreamUrlRef.current);
@@ -523,6 +607,23 @@ export default function IPTVScreen({
       activeStreamUrlRef.current = streamUrls[nextStreamIndex];
       retryAttemptRef.current = 0;
       qualityLimitIndexRef.current = 0;
+      if (!isNativePlayerUrl(streamUrls[nextStreamIndex])) {
+        if (Platform.OS !== "web") {
+          setVlcPlayback({
+            channelId: selectedChannel.id,
+            url: streamUrls[nextStreamIndex],
+          });
+          setVlcError("");
+          setVlcIsPlaying(true);
+          setVlcIsLoading(true);
+          setRecoveryMessage("Trying this backup stream with VLC…");
+        } else {
+          setRecoveryMessage(
+            "This stream protocol is not supported by the web player.",
+          );
+        }
+        return;
+      }
       if (Platform.OS !== "web") player.maxResolution = null;
       setRecoveryMessage(
         `Primary stream unavailable. Trying backup stream ${nextStreamIndex} of ${
@@ -535,6 +636,18 @@ export default function IPTVScreen({
       return;
     }
 
+    if (Platform.OS !== "web") {
+      setVlcPlayback({
+        channelId: selectedChannel.id,
+        url: activeStreamUrlRef.current ?? selectedChannel.url,
+      });
+      setVlcError("");
+      setVlcIsPlaying(true);
+      setVlcIsLoading(true);
+      setRecoveryMessage("Trying this stream with VLC…");
+      return;
+    }
+
     setRecoveryMessage(
       "Could not recover this stream. Check the source or try again.",
     );
@@ -542,6 +655,7 @@ export default function IPTVScreen({
     isOffline,
     active,
     isCasting,
+    isUsingVlc,
     player,
     selectedChannel?.fallbackUrls,
     selectedChannel?.id,
@@ -553,6 +667,15 @@ export default function IPTVScreen({
     if (!selectedChannel || isCasting) return;
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     retryTimerRef.current = null;
+    if (isUsingVlc && vlcStreamUrl) {
+      setVlcError("");
+      setVlcIsPlaying(true);
+      setVlcIsLoading(true);
+      setVlcRetryKey((current) => current + 1);
+      setRecoveryMessage("Retrying stream with VLC…");
+      setIsRetrying(true);
+      return;
+    }
     retryAttemptRef.current = 0;
     streamIndexRef.current = 0;
     qualityLimitIndexRef.current = 0;
@@ -567,6 +690,7 @@ export default function IPTVScreen({
 
   const canSeek = Boolean(
     selectedChannel &&
+      !isUsingVlc &&
       !isCasting &&
       !player.isLive &&
       Number.isFinite(player.duration) &&
@@ -579,6 +703,24 @@ export default function IPTVScreen({
   }, [player]);
   const onCastError = useCallback((message: string) => {
     setError(message);
+  }, []);
+  const onVlcError = useCallback((message: string) => {
+    setVlcError(message);
+    setRecoveryMessage(message);
+    setVlcIsPlaying(false);
+    setVlcIsLoading(false);
+    setIsRetrying(false);
+  }, []);
+  const onVlcLoading = useCallback((loading: boolean) => {
+    setVlcIsLoading(loading);
+    if (!loading) setIsRetrying(false);
+  }, []);
+  const onVlcPlaying = useCallback((playing: boolean) => {
+    setVlcIsPlaying(playing);
+    if (playing) {
+      setIsRetrying(false);
+      setRecoveryMessage("");
+    }
   }, []);
 
   const refreshAll = useCallback(async (
@@ -838,7 +980,12 @@ export default function IPTVScreen({
           selectedChannelId: loaded.channels[0].id,
         });
         setNotice(
-          `Added ${loaded.channels.length} channels from ${source.name}.`,
+          `Added ${loaded.channels.length} channels from ${source.name}.` +
+            (loaded.skippedStreams
+              ? ` Skipped ${loaded.skippedStreams} channel${
+                loaded.skippedStreams === 1 ? "" : "s"
+              } with unsupported stream URLs.`
+              : ""),
         );
       } else {
         const source: GuideSource = {
@@ -962,18 +1109,33 @@ export default function IPTVScreen({
               <View style={styles.playerCard}>
                 {selectedChannel
                   ? (
-                    <VideoView
-                      player={player}
-                      style={styles.video}
-                      contentFit="contain"
-                      nativeControls
-                      fullscreenOptions={{ enable: true }}
-                      allowsPictureInPicture={Platform.OS !== "web" &&
-                        !isCasting}
-                      startsPictureInPictureAutomatically={
-                        Platform.OS !== "web" && !isCasting
-                      }
-                    />
+                    isUsingVlc && vlcStreamUrl
+                      ? (
+                        <VlcStreamPlayer
+                          key={`${selectedChannel.id}:${vlcRetryKey}`}
+                          uri={vlcStreamUrl}
+                          paused={!active || !vlcIsPlaying || isCasting}
+                          retryKey={vlcRetryKey}
+                          style={styles.video}
+                          onError={onVlcError}
+                          onLoading={onVlcLoading}
+                          onPlaying={onVlcPlaying}
+                        />
+                      )
+                      : (
+                        <VideoView
+                          player={player}
+                          style={styles.video}
+                          contentFit="contain"
+                          nativeControls
+                          fullscreenOptions={{ enable: true }}
+                          allowsPictureInPicture={Platform.OS !== "web" &&
+                            !isCasting}
+                          startsPictureInPictureAutomatically={
+                            Platform.OS !== "web" && !isCasting
+                          }
+                        />
+                      )
                   )
                   : (
                     <View style={styles.playerEmpty}>
@@ -994,7 +1156,7 @@ export default function IPTVScreen({
               {selectedChannel
                 ? (
                   <View style={styles.playerControls}>
-                    {Platform.OS !== "web"
+                    {Platform.OS !== "web" && !isUsingVlc
                       ? (
                         <View style={styles.destinationControls}>
                           <View style={styles.destinationHeader}>
@@ -1030,6 +1192,10 @@ export default function IPTVScreen({
                                 channelId={selectedChannel.id}
                                 channelName={selectedChannel.name}
                                 streamUrl={selectedChannel.url}
+                                streamUrls={[
+                                  selectedChannel.url,
+                                  ...(selectedChannel.fallbackUrls ?? []),
+                                ]}
                                 tintColor={colors.ink}
                                 onCastingChange={onCastingChange}
                                 onError={onCastError}
@@ -1043,6 +1209,15 @@ export default function IPTVScreen({
                             AirPlay and Chromecast send video to a display.
                             Bluetooth routes audio only; choose it from your
                             device's media output controls.
+                          </Text>
+                        </View>
+                      )
+                      : isUsingVlc
+                      ? (
+                        <View style={styles.destinationControls}>
+                          <Text style={styles.destinationNote}>
+                            This stream is playing with VLC on this device.
+                            AirPlay and Chromecast are unavailable for it.
                           </Text>
                         </View>
                       )
@@ -1065,8 +1240,15 @@ export default function IPTVScreen({
                         accessibilityRole="button"
                         accessibilityLabel={isPlaying ? "Pause" : "Play"}
                         disabled={isCasting}
-                        onPress={() =>
-                          isPlaying ? player.pause() : player.play()}
+                        onPress={() => {
+                          if (isUsingVlc) {
+                            setVlcIsPlaying((playing) => !playing);
+                          } else if (isPlaying) {
+                            player.pause();
+                          } else {
+                            player.play();
+                          }
+                        }}
                         style={({ pressed }) => [
                           styles.primaryControlButton,
                           isCasting && styles.controlButtonDisabled,
@@ -1091,9 +1273,13 @@ export default function IPTVScreen({
                         <Text style={styles.controlButtonText}>10s ↷</Text>
                       </Pressable>
                       <Text style={styles.playbackTime}>
-                        {formatPlaybackTime(currentTime)} / {player.isLive
+                        {isUsingVlc
                           ? "LIVE"
-                          : formatPlaybackTime(player.duration)}
+                          : `${formatPlaybackTime(currentTime)} / ${
+                            player.isLive
+                              ? "LIVE"
+                              : formatPlaybackTime(player.duration)
+                          }`}
                       </Text>
                       <View style={styles.controlSpacer} />
                       <Pressable
@@ -1102,7 +1288,7 @@ export default function IPTVScreen({
                         accessibilityState={{
                           expanded: playerMenu === "speed",
                         }}
-                        disabled={isCasting}
+                        disabled={isCasting || isUsingVlc}
                         onPress={() =>
                           setPlayerMenu((current) =>
                             current === "speed" ? null : "speed"
@@ -1124,7 +1310,7 @@ export default function IPTVScreen({
                         accessibilityState={{
                           expanded: playerMenu === "subtitles",
                         }}
-                        disabled={isCasting}
+                        disabled={isCasting || isUsingVlc}
                         onPress={() =>
                           setPlayerMenu((current) =>
                             current === "subtitles" ? null : "subtitles"
@@ -1248,7 +1434,7 @@ export default function IPTVScreen({
                       )
                       : null}
 
-                    {player.isLive
+                    {player.isLive || isUsingVlc
                       ? (
                         <Text style={styles.livePlaybackHint}>
                           Live stream — rewind and fast-forward are unavailable.
@@ -1275,15 +1461,19 @@ export default function IPTVScreen({
                     )
                     : null}
                 </View>
-                {selectedChannel && (status === "loading" || isRetrying)
+                {selectedChannel &&
+                    (isRetrying ||
+                      (isUsingVlc ? vlcIsLoading : status === "loading"))
                   ? <ActivityIndicator color={colors.accent} />
                   : null}
               </View>
 
-              {selectedChannel && playbackError?.message
+              {selectedChannel && (isUsingVlc ? vlcError : playbackError?.message)
                 ? (
                   <Text style={styles.errorBanner}>
-                    Stream error: {playbackError.message}
+                    Stream error: {isUsingVlc
+                      ? vlcError
+                      : playbackError?.message}
                   </Text>
                 )
                 : null}
@@ -1296,7 +1486,8 @@ export default function IPTVScreen({
                         ? "No internet connection. Playback will retry when you reconnect."
                         : recoveryMessage}
                     </Text>
-                    {status === "error" && !isOffline
+                    {(status === "error" || Boolean(vlcError)) && !isOffline &&
+                        Platform.OS !== "web"
                       ? (
                         <Pressable
                           accessibilityRole="button"
@@ -1602,6 +1793,13 @@ export default function IPTVScreen({
                       <Text style={styles.sourceCount}>
                         {loaded?.channels.length ?? "—"}
                       </Text>
+                      {source.cachedAt && !source.contents
+                        ? (
+                          <Text style={styles.sourceHint}>
+                            {`Cached ${new Date(source.cachedAt).toLocaleString()}`}
+                          </Text>
+                        )
+                        : null}
                     </Pressable>
                     <Pressable
                       accessibilityRole="button"

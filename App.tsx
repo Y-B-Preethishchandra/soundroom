@@ -955,13 +955,14 @@ function MusicPlayer() {
   useEffect(() => {
     void AsyncStorage.getItem(REPEAT_MODE_KEY)
       .then((saved) => {
-        if (saved === 'one') setIsRepeating(true);
-        if (saved === 'all') setIsRepeatAll(true);
-        if (saved === 'true') setIsRepeating(true);
-        if (saved === 'false') {
-          setIsRepeating(false);
-          setIsRepeatAll(false);
-        }
+        const normalized = reviewHelpers.normalizeRepeatMode(
+          saved === 'true' ? 'one' : saved === 'false' ? 'off' : saved,
+        );
+        setIsRepeating(normalized === 'one');
+        setIsRepeatAll(normalized === 'all');
+        void AsyncStorage.setItem(REPEAT_MODE_KEY, normalized).catch(
+          (error: unknown) => setNotice(`Could not normalize repeat preference: ${errorMessage(error)}`),
+        );
       })
       .catch((error: unknown) => {
         setNotice(`Could not load repeat preference: ${errorMessage(error)}`);
@@ -1703,12 +1704,18 @@ function MusicPlayer() {
             setActiveAudioSlot('a');
             setCurrentTrack(savedTrack);
             if (typeof session.position === 'number' && Number.isFinite(session.position)) {
-              restoredPositionRef.current = Math.max(0, session.position);
+              restoredPositionRef.current = reviewHelpers.boundedRestoredPosition(
+                session.position,
+                savedTrack.duration,
+              );
               setPlayback((status) => ({
                 ...status,
                 currentTime: restoredPositionRef.current ?? 0,
                 playing: false,
               }));
+            } else {
+              restoredPositionRef.current = 0;
+              setPlayback((status) => ({ ...status, currentTime: 0, playing: false }));
             }
           }
         }
@@ -1941,8 +1948,13 @@ function MusicPlayer() {
       playTrack(queue[0]);
       return;
     }
-    const nextIndex = currentIndex + direction;
-    if (nextIndex < 0 || nextIndex >= queue.length) return;
+    let nextIndex = currentIndex + direction;
+    if (nextIndex < 0 || nextIndex >= queue.length) {
+      if (!isRepeatAll) return;
+      nextIndex = direction > 0
+        ? 0
+        : queue.length - 1;
+    }
     if (currentTrack && !isRepeating && !isRepeatAll) {
       const now = epochTime();
       void updateLibrary((currentTracks) =>
@@ -2186,8 +2198,11 @@ function MusicPlayer() {
       setNotice('The audio player did not initialize correctly.');
       return;
     }
-    if (isActiveSlot && restoredPositionRef.current !== null) {
-      const restoredPosition = restoredPositionRef.current;
+    const restoringActiveSlot = isActiveSlot && restoredPositionRef.current !== null;
+    if (restoringActiveSlot) {
+      const restoredPositionValue = restoredPositionRef.current;
+      if (restoredPositionValue === null) return;
+      const restoredPosition = restoredPositionValue;
       restoredPositionRef.current = null;
       try {
         element.seekToTime(restoredPosition);
@@ -2199,6 +2214,15 @@ function MusicPlayer() {
         currentTime: restoredPosition,
         playing: false,
       }));
+      if (isActiveSlot) {
+        try {
+          element.pause();
+        } catch {
+          // Paused restoration is best-effort if the platform handle rejects it.
+        }
+        updateNotification('paused', restoredPosition);
+        return;
+      }
     }
 
     try {
@@ -2348,9 +2372,9 @@ function MusicPlayer() {
       setNotice(`Could not play this track: ${reason}`);
       return;
     }
-    const unsupported =
-      /unsupported|codec|format|not supported|invalid/i.test(error.message);
-    if (unsupported) {
+    const classifiedReason =
+      reviewHelpers.classifyAudioError(error) as 'missing' | 'permission' | 'unsupported';
+    if (classifiedReason === 'unsupported') {
       void updateLibrary((currentTracks) =>
         currentTracks.map((track) =>
           track.id === trackId
@@ -2361,8 +2385,17 @@ function MusicPlayer() {
       setNotice('This track could not be played because its audio format is unsupported.');
       return;
     }
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((track) =>
+        track.id === trackId
+          ? { ...track, unavailable: true, unavailableReason: classifiedReason }
+          : track,
+      ),
+    ).catch(() => undefined);
     setNotice(
-      `Could not play this audio file. Its format may not be supported on this device: ${error.message}`,
+      classifiedReason === 'permission'
+        ? 'Could not play this track because source folder permission was revoked.'
+        : 'Could not play this track because the source file is missing or no longer accessible.',
     );
   };
 
@@ -3459,7 +3492,7 @@ function MusicPlayer() {
         .filter((track): track is Track => Boolean(track))
         .flatMap((track) => [
           `#EXTINF:${Math.max(0, Math.round(track.duration ?? 0))},${track.artist} - ${track.title}`,
-          track.sourceUri ?? track.uri,
+          track.uri,
         ]),
     ];
     const content = `${lines.join('\n')}\n`;
@@ -3597,21 +3630,26 @@ function MusicPlayer() {
         group.filter((track) => track.id !== keeper.id).map((track) => track.id),
       );
       if (duplicateIds.size === 0) return;
+      const duplicates = group.filter((track) => duplicateIds.has(track.id));
+      const mergedStatistics = reviewHelpers.mergeDuplicateStatistics(
+        keeper,
+        duplicates,
+      ) as {
+        playCount: number;
+        listeningSeconds: number;
+        completedCount: number;
+        skippedCount: number;
+        firstPlayedAt?: number;
+        lastPlayedAt?: number;
+        dailyListening: Record<string, number>;
+      };
       await updateLibrary((currentTracks) =>
         currentTracks
           .map((track) => {
             if (track.id !== keeper.id) return track;
-            const duplicates = currentTracks.filter((item) => duplicateIds.has(item.id));
             return {
               ...track,
-              playCount: (track.playCount ?? 0) +
-                duplicates.reduce((total, item) => total + (item.playCount ?? 0), 0),
-              listeningSeconds: (track.listeningSeconds ?? 0) +
-                duplicates.reduce((total, item) => total + (item.listeningSeconds ?? 0), 0),
-              completedCount: (track.completedCount ?? 0) +
-                duplicates.reduce((total, item) => total + (item.completedCount ?? 0), 0),
-              skippedCount: (track.skippedCount ?? 0) +
-                duplicates.reduce((total, item) => total + (item.skippedCount ?? 0), 0),
+              ...mergedStatistics,
             };
           })
           .filter((track) => !duplicateIds.has(track.id)),
@@ -3627,6 +3665,50 @@ function MusicPlayer() {
           updatedAt: Date.now(),
         })),
       );
+      const nextQueue = playbackQueueRef.current
+        .map((track) => duplicateIds.has(track.id) ? keeper : track)
+        .filter((track, index, queue) =>
+          queue.findIndex((item) => item.id === track.id) === index
+        );
+      setPlaybackQueueSynced(nextQueue);
+      if (currentTrack && duplicateIds.has(currentTrack.id)) {
+        const keeperFromQueue = nextQueue.find((track) => track.id === keeper.id);
+        if (keeperFromQueue) {
+          if (playback.playing) {
+            playTrack(keeperFromQueue, nextQueue);
+          } else {
+            setCurrentTrack(keeperFromQueue);
+            currentTrackIdRef.current = keeperFromQueue.id;
+            setPlayback({ currentTime: 0, duration: keeperFromQueue.duration ?? 0, playing: false });
+          }
+        } else {
+          audioRef.current?.pause();
+          currentTrackIdRef.current = null;
+          setCurrentTrack(null);
+          setPlayback({ currentTime: 0, duration: 0, playing: false });
+        }
+      }
+      for (const duplicate of duplicates) {
+        if (Platform.OS === 'web') {
+          if (duplicate.uri) revokeWebObjectUrl(duplicate.uri);
+          if (duplicate.artworkUri) revokeWebObjectUrl(duplicate.artworkUri);
+          if (duplicate.customArtworkUri) revokeWebObjectUrl(duplicate.customArtworkUri);
+          await removeWebAudio(duplicate.id);
+        } else {
+          if (duplicate.uri !== duplicate.sourceUri) {
+            const file = new File(duplicate.uri);
+            if (file.exists) file.delete();
+          }
+          if (duplicate.artworkUri) {
+            const artworkFile = new File(duplicate.artworkUri);
+            if (artworkFile.exists) artworkFile.delete();
+          }
+          if (duplicate.customArtworkUri) {
+            const customArtworkFile = new File(duplicate.customArtworkUri);
+            if (customArtworkFile.exists) customArtworkFile.delete();
+          }
+        }
+      }
       setDuplicateReviewGroups((groups) =>
         groups.filter((item) => item !== group),
       );

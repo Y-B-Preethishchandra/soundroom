@@ -13,6 +13,8 @@ const {
   validateMetadataNumber,
   aggregateDailyListening,
   mergeDuplicateStatistics,
+  classifyAudioError,
+  repeatAllPreviousIndex,
 } = require('../reviewHelpers.cjs');
 
 test('filters unavailable tracks from playback surfaces', () => {
@@ -84,13 +86,26 @@ test('daily listening aggregates persisted per-day totals', () => {
 
 test('duplicate merge statistics include all listening fields', () => {
   const merged = mergeDuplicateStatistics(
-    { playCount: 2, listeningSeconds: 20, completedCount: 1, skippedCount: 0, firstPlayedAt: 100, lastPlayedAt: 200 },
+    { playCount: 2, listeningSeconds: 20, completedCount: 1, skippedCount: 0, firstPlayedAt: 100, lastPlayedAt: 200, dailyListening: { '2026-12-01': 10 } },
     [
-      { playCount: 3, listeningSeconds: 30, completedCount: 2, skippedCount: 1, firstPlayedAt: 50, lastPlayedAt: 300 },
+      { playCount: 3, listeningSeconds: 30, completedCount: 2, skippedCount: 1, firstPlayedAt: 50, lastPlayedAt: 300, dailyListening: { '2026-12-01': 15 } },
     ],
   );
   assert.equal(merged.playCount, 5);
   assert.equal(merged.listeningSeconds, 50);
   assert.equal(merged.firstPlayedAt, 50);
   assert.equal(merged.lastPlayedAt, 300);
+  assert.deepEqual(merged.dailyListening, { '2026-12-01': 25 });
+});
+
+test('repeat-all previous navigation wraps to the final track', () => {
+  assert.equal(repeatAllPreviousIndex(3, 0), 2);
+  assert.equal(repeatAllPreviousIndex(3, 2), 1);
+  assert.equal(repeatAllPreviousIndex(0, 0), -1);
+});
+
+test('audio errors are classified by missing, permission, or unsupported cause', () => {
+  assert.equal(classifyAudioError({ name: 'NotFoundError', message: 'No such file' }), 'missing');
+  assert.equal(classifyAudioError({ name: 'SecurityError', message: 'Permission denied' }), 'permission');
+  assert.equal(classifyAudioError({ message: 'Audio codec is not supported' }), 'unsupported');
 });

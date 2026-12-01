@@ -173,8 +173,17 @@ export async function reconcileWebAudioLibrary(trackIds: string[]) {
           && validKeys.has(key.slice('web-artwork:'.length));
         const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
           && validKeys.has(key.slice('web-custom-artwork:'.length));
-        const isMetadataKey =
-          key.startsWith(WEB_METADATA_PREFIX);
+        const isMetadataKey = (() => {
+          if (!key.startsWith(WEB_METADATA_PREFIX)) return false;
+          const suffix = key.slice(WEB_METADATA_PREFIX.length);
+          if (suffix.startsWith('artwork:')) {
+            return validKeys.has(suffix.slice('artwork:'.length));
+          }
+          if (suffix.startsWith('custom-artwork:')) {
+            return validKeys.has(suffix.slice('custom-artwork:'.length));
+          }
+          return validKeys.has(suffix);
+        })();
         if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey && !isMetadataKey) store.delete(key);
       }
     };

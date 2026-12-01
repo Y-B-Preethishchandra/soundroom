@@ -51,13 +51,19 @@ function isOptionalHttpUrl(value: unknown): value is string | undefined {
   }
 }
 
+function isOptionalTimestamp(value: unknown): value is number | undefined {
+  return value === undefined ||
+    (typeof value === "number" && Number.isFinite(value) && value >= 0);
+}
+
 function validSource(value: unknown): value is PlaylistSource {
   return isRecord(value) &&
     isNonEmptyString(value.id) &&
     isNonEmptyString(value.name) &&
     isOptionalHttpUrl(value.url) &&
     isOptionalString(value.contents) &&
-    isOptionalString(value.cachedContents);
+    isOptionalString(value.cachedContents) &&
+    isOptionalTimestamp(value.cachedAt);
 }
 
 function validGuide(value: unknown): value is GuideSource {

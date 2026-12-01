@@ -4,6 +4,7 @@ export type PlaylistSource = {
   url?: string;
   contents?: string;
   cachedContents?: string;
+  cachedAt?: number;
 };
 
 export type Channel = {
@@ -22,6 +23,11 @@ export type Channel = {
 const MAX_PLAYLIST_CHARS = 3_000_000;
 const MAX_FALLBACK_STREAMS = 3;
 
+export type ParsedM3u = {
+  channels: Channel[];
+  skippedStreams: number;
+};
+
 function normalizeIdentity(value: string | undefined): string {
   return value?.normalize("NFKC").trim().toLowerCase() ?? "";
 }
@@ -36,12 +42,12 @@ function stableHash(value: string): string {
 }
 
 function channelVariantKey(
-  channel: Pick<Channel, "tvgId" | "name" | "group">,
+  channel: Pick<Channel, "sourceId" | "tvgId" | "name" | "group">,
 ): string {
   const tvgId = normalizeIdentity(channel.tvgId);
   return tvgId
-    ? `id:${tvgId}`
-    : `name:${normalizeIdentity(channel.name)}|${
+    ? `source:${normalizeIdentity(channel.sourceId)}|id:${tvgId}`
+    : `source:${normalizeIdentity(channel.sourceId)}|name:${normalizeIdentity(channel.name)}|${
       normalizeIdentity(channel.group)
     }`;
 }
@@ -70,11 +76,43 @@ export function validateHttpUrl(value: string): string {
   return parsed.href;
 }
 
+export function validateStreamUrl(value: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    throw new Error("Enter a complete stream URL.");
+  }
+  if (
+    parsed.protocol !== "http:" && parsed.protocol !== "https:" &&
+    parsed.protocol !== "srt:" && parsed.protocol !== "rtmp:"
+  ) {
+    throw new Error(
+      "Only HTTP, HTTPS, SRT, and RTMP stream URLs are supported.",
+    );
+  }
+  if (
+    (parsed.protocol === "srt:" || parsed.protocol === "rtmp:") &&
+    !parsed.hostname
+  ) {
+    throw new Error("Enter a valid SRT or RTMP stream URL.");
+  }
+  return parsed.href;
+}
+
 export function parseM3u(
   contents: string,
   sourceId: string,
   baseUrl?: string,
 ): Channel[] {
+  return parseM3uWithDiagnostics(contents, sourceId, baseUrl).channels;
+}
+
+export function parseM3uWithDiagnostics(
+  contents: string,
+  sourceId: string,
+  baseUrl?: string,
+): ParsedM3u {
   if (contents.length > MAX_PLAYLIST_CHARS) {
     throw new Error("This playlist is too large to import (maximum 3 MB).");
   }
@@ -83,6 +121,7 @@ export function parseM3u(
   const channels: Channel[] = [];
   let pending: Omit<Channel, "id" | "sourceId" | "url"> | undefined;
   const identityCounts = new Map<string, number>();
+  let skippedStreams = 0;
   for (const rawLine of lines) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -110,13 +149,19 @@ export function parseM3u(
       continue;
     }
 
-    if (line.startsWith("#") || !pending) continue;
+    if (line.startsWith("#")) {
+      if (!/^#EXTVLCOPT(?::|=)/i.test(line)) pending = undefined;
+      continue;
+    }
+    if (!pending) continue;
 
     let url: string;
     try {
-      url = validateHttpUrl(baseUrl ? new URL(line, baseUrl).href : line);
+      url = validateStreamUrl(baseUrl ? new URL(line, baseUrl).href : line);
     } catch {
-      throw new Error(`Invalid stream URL for "${pending.name}".`);
+      skippedStreams += 1;
+      pending = undefined;
+      continue;
     }
 
     const channel = {
@@ -152,11 +197,14 @@ export function parseM3u(
     variantsByChannel.set(key, variants);
   }
 
-  return channels.map((channel) => {
-    const fallbackUrls = variantsByChannel
-      .get(channelVariantKey(channel))
-      ?.filter((url) => url !== channel.url)
-      .slice(0, MAX_FALLBACK_STREAMS);
-    return fallbackUrls?.length ? { ...channel, fallbackUrls } : channel;
-  });
+  return {
+    channels: channels.map((channel) => {
+      const fallbackUrls = variantsByChannel
+        .get(channelVariantKey(channel))
+        ?.filter((url) => url !== channel.url)
+        .slice(0, MAX_FALLBACK_STREAMS);
+      return fallbackUrls?.length ? { ...channel, fallbackUrls } : channel;
+    }),
+    skippedStreams,
+  };
 }

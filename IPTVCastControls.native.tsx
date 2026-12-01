@@ -17,6 +17,7 @@ export default function IPTVCastControls({
   channelId,
   channelName,
   streamUrl,
+  streamUrls,
   tintColor,
   onCastingChange,
   onError,
@@ -25,6 +26,7 @@ export default function IPTVCastControls({
   const connectedRef = useRef(false);
   const previousClientRef = useRef(client);
   const loadedStreamRef = useRef<string | null>(null);
+  const activeCandidateRef = useRef(0);
   const onCastingChangeRef = useRef(onCastingChange);
   const onErrorRef = useRef(onError);
 
@@ -50,36 +52,61 @@ export default function IPTVCastControls({
       previousClientRef.current = client;
     }
     connectedRef.current = true;
-    onCastingChangeRef.current(true);
     if (!channelId || !channelName || !streamUrl) return;
 
-    const streamKey = `${channelId}:${streamUrl}`;
+    const candidates = [...new Set([
+      streamUrl,
+      ...(streamUrls ?? []).filter((url) => url && url !== streamUrl),
+    ])];
+    const streamKey = `${channelId}:${candidates.join("|")}`;
     if (loadedStreamRef.current === streamKey) return;
     loadedStreamRef.current = streamKey;
+    activeCandidateRef.current = 0;
 
-    void client.loadMedia({
-      autoplay: true,
-      mediaInfo: {
-        contentUrl: streamUrl,
-        contentType: contentTypeForUrl(streamUrl),
-        streamType: MediaStreamType.LIVE,
-        metadata: { type: "generic", title: channelName },
-      },
-    }).then(() => {
-      if (!cancelled) onCastingChangeRef.current(true);
-    }).catch((error: unknown) => {
-      if (cancelled) return;
-      loadedStreamRef.current = null;
-      onErrorRef.current(
-        error instanceof Error
-          ? `Could not start Chromecast playback: ${error.message}`
-          : "Could not start Chromecast playback.",
-      );
-    });
+    const loadCandidate = (index: number) => {
+      if (cancelled || index >= candidates.length) {
+        if (!cancelled) {
+          loadedStreamRef.current = null;
+          onCastingChangeRef.current(false);
+          onErrorRef.current("Could not start Chromecast playback with the primary or fallback streams.");
+        }
+        return;
+      }
+      const candidateUrl = candidates[index];
+      activeCandidateRef.current = index;
+      void client.loadMedia({
+        autoplay: true,
+        mediaInfo: {
+          contentUrl: candidateUrl,
+          contentType: contentTypeForUrl(candidateUrl),
+          streamType: MediaStreamType.LIVE,
+          metadata: { type: "generic", title: channelName },
+        },
+      }).then(() => {
+        if (!cancelled) {
+          loadedStreamRef.current = streamKey;
+          onCastingChangeRef.current(true);
+        }
+      }).catch((error: unknown) => {
+        if (cancelled) return;
+        loadedStreamRef.current = null;
+        if (index + 1 < candidates.length) {
+          loadCandidate(index + 1);
+          return;
+        }
+        onCastingChangeRef.current(false);
+        onErrorRef.current(
+          error instanceof Error
+            ? `Could not start Chromecast playback: ${error.message}`
+            : "Could not start Chromecast playback.",
+        );
+      });
+    };
+    loadCandidate(0);
     return () => {
       cancelled = true;
     };
-  }, [channelId, channelName, client, streamUrl]);
+  }, [channelId, channelName, client, streamUrl, streamUrls]);
 
   return (
     <CastButton
