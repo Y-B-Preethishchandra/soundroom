@@ -1,13 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
 import {
   deriveChannelView,
   filterAndSortChannels,
   fuzzyChannelNameMatch,
   getChannelMetadataOptions,
 } from "../src/channelFilters";
-import { guideChannelMatches, normalizeGuideIdentity, parseXmltv } from "../src/guide";
 import {
+  findGuideChannelMatches,
+  getLiveProgrammesNow,
+  guideChannelMatches,
+  normalizeGuideIdentity,
+  parseXmltv,
+} from "../src/guide";
+import { decompressGzipToText, isGzipBytes } from "../src/gzip";
+import {
+  classifyWebPlaybackError,
   finalizeM3uEntries,
   getUnsupportedPlaybackOptionError,
   parseM3u,
@@ -300,4 +309,142 @@ test("M3U parser maps Kodi adaptive DRM license properties and checks target cap
     "source-1",
   );
   assert.match(getUnsupportedPlaybackOptionError(unknownDrmChannel, "native") ?? "", /unsupported DRM/);
+});
+
+test("decompresses gzipped XMLTV buffers and indexes live shows by channel", async () => {
+  const xmltv = '<tv><channel id="news"><display-name>News</display-name></channel>' +
+    '<programme channel="news" start="20261201160000 +0000" stop="20261201180000 +0000"><title>Evening News</title></programme>' +
+    '<programme channel="news" start="20261201180000 +0000" stop="20261201200000 +0000"><title>Late Show</title></programme></tv>';
+  const gzipped = new Uint8Array(gzipSync(Buffer.from(xmltv, "utf8")));
+  assert.equal(isGzipBytes(gzipped), true);
+  assert.equal(isGzipBytes(new Uint8Array([0x3c, 0x74, 0x76])), false);
+
+  const decoded = decompressGzipToText(gzipped);
+  assert.equal(decoded, xmltv);
+
+  const parsedGuide = parseXmltv(decoded, "guide-1");
+  const channels = parseM3u(
+    '#EXTINF:-1 tvg-id="news" group-title="News",News One\nhttps://example.com/news.m3u8',
+    "src-1",
+  );
+  const nowMs = Date.UTC(2026, 11, 1, 17, 0, 0);
+  const liveNow = getLiveProgrammesNow([parsedGuide], channels, nowMs);
+  assert.equal(liveNow.length, 1);
+  assert.equal(liveNow[0].channel.name, "News One");
+  assert.equal(liveNow[0].programme.title, "Evening News");
+});
+
+test("channel filters support group filtering and hidden groups", () => {
+  const channels = parseM3u(
+    '#EXTINF:-1 group-title="News",Channel A\nhttps://example.com/a.m3u8\n' +
+      '#EXTINF:-1 group-title="Sports",Channel B\nhttps://example.com/b.m3u8\n' +
+      '#EXTINF:-1 group-title="Kids",Channel C\nhttps://example.com/c.m3u8',
+    "src-1",
+  );
+  const viewHidden = deriveChannelView(channels, "all", {
+    query: "",
+    country: null,
+    language: null,
+    hiddenGroups: ["Sports"],
+    sortOrder: "asc",
+  });
+  assert.deepEqual(viewHidden.groupOptions, ["Kids", "News", "Sports"]);
+  assert.deepEqual(
+    viewHidden.visibleChannels.map((c) => c.name),
+    ["Channel A", "Channel C"],
+  );
+
+  const viewGroup = deriveChannelView(channels, "all", {
+    query: "",
+    country: null,
+    language: null,
+    group: "News",
+    sortOrder: "asc",
+  });
+  assert.deepEqual(
+    viewGroup.visibleChannels.map((c) => c.name),
+    ["Channel A"],
+  );
+});
+
+test("guide matching prioritizes exact tvgId and flags ambiguous name matches", () => {
+  const guide = parseXmltv(
+    '<tv>' +
+      '<channel id="news.uk"><display-name>News</display-name></channel>' +
+      '<channel id="news.us"><display-name>News</display-name></channel>' +
+      "</tv>",
+    "guide-1",
+  );
+
+  const exact = findGuideChannelMatches(
+    { name: "News", tvgId: "news.us" },
+    guide.channels,
+  );
+  assert.equal(exact.matchType, "exact-id");
+  assert.equal(exact.ambiguous, false);
+  assert.deepEqual(
+    exact.matches.map((c) => c.id),
+    ["news.us"],
+  );
+
+  const ambiguous = findGuideChannelMatches({ name: "News" }, guide.channels);
+  assert.equal(ambiguous.matchType, "name");
+  assert.equal(ambiguous.ambiguous, true);
+  assert.equal(ambiguous.matches.length, 2);
+});
+
+test("web playback error classifier differentiates SRT, mixed content, CORS, and codec errors", () => {
+  assert.match(
+    classifyWebPlaybackError("srt://10.0.0.1:4001"),
+    /SRT and RTMP streams require native VLC/,
+  );
+  assert.match(
+    classifyWebPlaybackError("http://stream.example.com/live.m3u8", {
+      pageProtocol: "https:",
+    }),
+    /mixed-content security/,
+  );
+  assert.match(
+    classifyWebPlaybackError("https://stream.example.com/live.m3u8", {
+      playerErrorMessage: "MEDIA_ERR_SRC_NOT_SUPPORTED codec error",
+    }),
+    /codec or format/,
+  );
+  assert.match(
+    classifyWebPlaybackError("https://stream.example.com/live.m3u8", {
+      playerErrorMessage: "CORS network fetch blocked",
+    }),
+    /CORS/,
+  );
+});
+
+test("IPTV metadata filters split slash variants and match common country/language aliases", () => {
+  const channels = parseM3u(
+    '#EXTINF:-1 tvg-country="USA/United States" lang="eng",News One\nhttps://example.com/1.m3u8\n' +
+      '#EXTINF:-1 country="GB" tvg-language="Spanish",News Two\nhttps://example.com/2.m3u8',
+    "source-1",
+  );
+
+  assert.deepEqual(getChannelMetadataOptions(channels, "country"), [
+    "GB",
+    "USA",
+  ]);
+  assert.deepEqual(
+    filterAndSortChannels(channels, {
+      query: "",
+      country: "United States",
+      language: "English",
+      sortOrder: "asc",
+    }).map((c) => c.name),
+    ["News One"],
+  );
+  assert.deepEqual(
+    filterAndSortChannels(channels, {
+      query: "",
+      country: "United Kingdom",
+      language: "es",
+      sortOrder: "asc",
+    }).map((c) => c.name),
+    ["News Two"],
+  );
 });

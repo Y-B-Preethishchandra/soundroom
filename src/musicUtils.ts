@@ -3,9 +3,11 @@ import type {
   CollectionMode,
   ImportAudioAsset,
   LibraryGroup,
+  LrcLine,
   Playlist,
   SortMode,
   Track,
+  TrackBookmark,
 } from './musicTypes';
 
 const AUDIO_FILE_EXTENSIONS = new Set([
@@ -100,6 +102,87 @@ export function epochTime(): number {
   return Date.now();
 }
 
+export function isTrackBookmark(value: unknown): value is TrackBookmark {
+  if (typeof value !== 'object' || value === null) return false;
+  const bookmark = value as Partial<TrackBookmark>;
+  return (
+    typeof bookmark.id === 'string' &&
+    typeof bookmark.label === 'string' &&
+    typeof bookmark.position === 'number' &&
+    Number.isFinite(bookmark.position) &&
+    bookmark.position >= 0 &&
+    typeof bookmark.createdAt === 'number' &&
+    Number.isFinite(bookmark.createdAt)
+  );
+}
+
+const METADATA_OVERRIDE_STRING_KEYS = new Set([
+  'title',
+  'artist',
+  'album',
+  'albumArtist',
+  'composer',
+  'genre',
+  'year',
+  'comments',
+]);
+
+const METADATA_OVERRIDE_INT_LIMITS: Record<string, { min: number; max: number }> = {
+  bpm: { min: 1, max: 300 },
+  trackNumber: { min: 1, max: 999 },
+  discNumber: { min: 1, max: 999 },
+};
+
+function isValidMetadataOverrides(value: unknown): value is Track['metadataOverrides'] {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (item === undefined) continue;
+    if (METADATA_OVERRIDE_STRING_KEYS.has(key)) {
+      if (typeof item !== 'string') return false;
+      continue;
+    }
+    const limits = METADATA_OVERRIDE_INT_LIMITS[key];
+    if (limits) {
+      if (typeof item !== 'number' || !Number.isInteger(item) || item < limits.min || item > limits.max) {
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+export function sanitizeMetadataOverrides(
+  value: unknown,
+): Track['metadataOverrides'] | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const cleaned: NonNullable<Track['metadataOverrides']> = {};
+  if (typeof raw.title === 'string' && raw.title.trim()) cleaned.title = raw.title.trim();
+  if (typeof raw.artist === 'string' && raw.artist.trim()) cleaned.artist = raw.artist.trim();
+  if (typeof raw.album === 'string' && raw.album.trim()) cleaned.album = raw.album.trim();
+  if (typeof raw.albumArtist === 'string' && raw.albumArtist.trim()) cleaned.albumArtist = raw.albumArtist.trim();
+  if (typeof raw.composer === 'string' && raw.composer.trim()) cleaned.composer = raw.composer.trim();
+  if (typeof raw.genre === 'string' && raw.genre.trim()) cleaned.genre = raw.genre.trim();
+  if (typeof raw.year === 'string' && /^(19|20)\d{2}$/.test(raw.year.trim())) {
+    cleaned.year = raw.year.trim();
+  }
+  if (typeof raw.comments === 'string' && raw.comments.trim()) cleaned.comments = raw.comments.trim();
+  for (const [key, limits] of Object.entries(METADATA_OVERRIDE_INT_LIMITS)) {
+    const candidate = raw[key];
+    if (
+      typeof candidate === 'number' &&
+      Number.isInteger(candidate) &&
+      candidate >= limits.min &&
+      candidate <= limits.max
+    ) {
+      (cleaned as Record<string, unknown>)[key] = candidate;
+    }
+  }
+  return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+}
+
 export function isTrack(value: unknown): value is Track {
   if (typeof value !== 'object' || value === null) return false;
   const track = value as Partial<Track>;
@@ -109,7 +192,9 @@ export function isTrack(value: unknown): value is Track {
     item === undefined || finiteNonNegative(item);
   return (
     typeof track.id === 'string' &&
+    track.id.trim().length > 0 &&
     typeof track.uri === 'string' &&
+    track.uri.trim().length > 0 &&
     typeof track.fileName === 'string' &&
     typeof track.title === 'string' &&
     typeof track.artist === 'string' &&
@@ -118,6 +203,14 @@ export function isTrack(value: unknown): value is Track {
       track.unavailableReason === 'missing' ||
       track.unavailableReason === 'permission' ||
       track.unavailableReason === 'unsupported') &&
+    (track.favorite === undefined || typeof track.favorite === 'boolean') &&
+    (track.bookmarks === undefined ||
+      (Array.isArray(track.bookmarks) && track.bookmarks.every(isTrackBookmark))) &&
+    (track.replayGainDb === undefined ||
+      (typeof track.replayGainDb === 'number' &&
+        Number.isFinite(track.replayGainDb) &&
+        track.replayGainDb >= -30 &&
+        track.replayGainDb <= 24)) &&
     (track.artworkUri === undefined || typeof track.artworkUri === 'string') &&
     (track.customArtworkUri === undefined || typeof track.customArtworkUri === 'string') &&
     optionalFiniteNonNegative(track.duration) &&
@@ -146,12 +239,7 @@ export function isTrack(value: unknown): value is Track {
     (track.trackNumber === undefined || (Number.isInteger(track.trackNumber) && track.trackNumber > 0 && track.trackNumber <= 999)) &&
     (track.discNumber === undefined || (Number.isInteger(track.discNumber) && track.discNumber > 0 && track.discNumber <= 999)) &&
     (track.comments === undefined || typeof track.comments === 'string') &&
-    (track.metadataOverrides === undefined ||
-      (typeof track.metadataOverrides === 'object' &&
-        track.metadataOverrides !== null &&
-        Object.values(track.metadataOverrides).every(
-          (value) => typeof value === 'string' || typeof value === 'number',
-        ))) &&
+    (track.metadataOverrides === undefined || isValidMetadataOverrides(track.metadataOverrides)) &&
     (track.metadataLoaded === undefined || typeof track.metadataLoaded === 'boolean') &&
     (track.aiTags === undefined ||
       (Array.isArray(track.aiTags) &&
@@ -161,12 +249,14 @@ export function isTrack(value: unknown): value is Track {
             tag !== null &&
             (tag.category === 'genre' || tag.category === 'mood' || tag.category === 'theme') &&
             typeof tag.label === 'string' &&
-            typeof tag.score === 'number',
+            typeof tag.score === 'number' &&
+            Number.isFinite(tag.score) &&
+            tag.score >= 0,
         ))) &&
-    (track.aiAnalyzedAt === undefined || typeof track.aiAnalyzedAt === 'number') &&
-    (track.aiAnalysisVersion === undefined || typeof track.aiAnalysisVersion === 'number') &&
+    optionalFiniteNonNegative(track.aiAnalyzedAt) &&
+    optionalFiniteNonNegative(track.aiAnalysisVersion) &&
     (track.aiError === undefined || typeof track.aiError === 'string') &&
-    typeof track.addedAt === 'number'
+    finiteNonNegative(track.addedAt)
   );
 }
 
@@ -235,6 +325,46 @@ export function compareMetadataValues(first: string, second: string): number {
   return METADATA_COLLATOR.compare(first, second);
 }
 
+const NUMERIC_SORT_MODES = new Set<SortMode>(['track', 'disc', 'bpm', 'year']);
+
+function leadingSortNumber(value: string): number | null {
+  const match = /^\s*(\d+(?:\.\d+)?)/.exec(value);
+  if (!match) return null;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export function compareSortValues(
+  first: string,
+  second: string,
+  sortMode: SortMode,
+  sortDirection: 'ascending' | 'descending',
+): number {
+  const firstTrimmed = first.trim();
+  const secondTrimmed = second.trim();
+  if (!firstTrimmed && !secondTrimmed) return 0;
+  if (!firstTrimmed) return 1;
+  if (!secondTrimmed) return -1;
+
+  let comparison = 0;
+  if (NUMERIC_SORT_MODES.has(sortMode)) {
+    const firstNum = leadingSortNumber(firstTrimmed);
+    const secondNum = leadingSortNumber(secondTrimmed);
+    if (firstNum !== null && secondNum !== null && firstNum !== secondNum) {
+      comparison = firstNum - secondNum;
+    } else if (firstNum !== null && secondNum === null) {
+      comparison = -1;
+    } else if (firstNum === null && secondNum !== null) {
+      comparison = 1;
+    } else {
+      comparison = METADATA_COLLATOR.compare(firstTrimmed, secondTrimmed);
+    }
+  } else {
+    comparison = METADATA_COLLATOR.compare(firstTrimmed, secondTrimmed);
+  }
+  return comparison * (sortDirection === 'ascending' ? 1 : -1);
+}
+
 export function trackSortValue(track: Track, sortMode: SortMode): string {
   if (sortMode.startsWith('metadata:')) {
     return track.metadata?.[sortMode.slice('metadata:'.length)] ?? '';
@@ -242,11 +372,11 @@ export function trackSortValue(track: Track, sortMode: SortMode): string {
   switch (sortMode) {
     case 'name': return track.title;
     case 'artist': return track.artist;
-    case 'album': return track.album ?? '';
-    case 'albumArtist': return track.albumArtist ?? '';
-    case 'composer': return track.composer ?? '';
+    case 'album': return track.album ?? track.metadata?.Album ?? '';
+    case 'albumArtist': return track.albumArtist ?? track.metadata?.['Album artist'] ?? '';
+    case 'composer': return track.composer ?? track.metadata?.Composer ?? '';
     case 'genre':
-      return track.aiTags?.find((tag) => tag.category === 'genre')?.label ?? track.genre ?? '';
+      return track.aiTags?.find((tag) => tag.category === 'genre')?.label ?? track.genre ?? track.metadata?.Genre ?? '';
     case 'year': return track.year ?? track.metadata?.Date ?? '';
     case 'track': return track.trackNumber?.toString() ?? track.metadata?.Track ?? '';
     case 'disc': return track.discNumber?.toString() ?? track.metadata?.Disc ?? '';
@@ -262,24 +392,38 @@ export function groupSortValue(
   browseMode: BrowseMode,
 ): string {
   if (sortMode.startsWith('metadata:')) {
-    return group.metadata[sortMode.slice('metadata:'.length)] ?? group.title;
+    return group.metadata[sortMode.slice('metadata:'.length)] ?? '';
   }
   if (sortMode === 'dateAdded') return '';
   if (sortMode === 'name') return group.title;
-  if (sortMode === 'artist' && browseMode === 'albums') return group.subtitle;
-  const fieldBySortMode: Partial<Record<SortMode, string>> = {
-    artist: 'Artist',
-    album: 'Album',
-    albumArtist: 'Album artist',
-    composer: 'Composer',
-    genre: 'Genre',
-    year: 'Date',
-    track: 'Track',
-    disc: 'Disc',
-    bpm: 'BPM',
-  };
-  const field = fieldBySortMode[sortMode];
-  return (field && group.metadata[field]) || group.title;
+  const representative = group.tracks[0];
+  switch (sortMode) {
+    case 'artist':
+      if (browseMode === 'albums') return group.subtitle;
+      if (browseMode === 'artists') return group.title;
+      return representative?.artist ?? group.metadata.Artist ?? '';
+    case 'album':
+      if (browseMode === 'albums') return group.title;
+      return representative?.album ?? group.metadata.Album ?? '';
+    case 'albumArtist':
+      return representative?.albumArtist ?? group.metadata['Album artist'] ?? (browseMode === 'albums' ? group.subtitle : '');
+    case 'composer':
+      if (browseMode === 'composers') return group.title;
+      return representative?.composer ?? group.metadata.Composer ?? '';
+    case 'genre':
+      if (browseMode === 'genres') return group.title;
+      return representative?.genre ?? group.metadata.Genre ?? '';
+    case 'year':
+      return representative?.year ?? group.metadata.Date ?? '';
+    case 'track':
+      return representative?.trackNumber?.toString() ?? group.metadata.Track ?? '';
+    case 'disc':
+      return representative?.discNumber?.toString() ?? group.metadata.Disc ?? '';
+    case 'bpm':
+      return representative?.bpm?.toString() ?? group.metadata.BPM ?? '';
+    default:
+      return group.metadata[sortMode] ?? '';
+  }
 }
 
 export function groupDetails(
@@ -363,43 +507,195 @@ function normalizedBasename(value: string): string {
   return withoutQuery.split('/').pop() ?? withoutQuery;
 }
 
-export function matchM3uLibraryEntry(
+export type M3uMatchResult =
+  | { track: Track; matchType: 'sourceUri' | 'uri' | 'fileName' | 'basename' | 'extinf'; ambiguous: false }
+  | { track: undefined; matchType: 'ambiguous'; ambiguous: true; candidates: Track[] }
+  | { track: undefined; matchType: 'none'; ambiguous: false };
+
+function normalizedTrackDisplayTitle(value: string): string {
+  return value.trim().toLocaleLowerCase().replace(/\s+/g, ' ');
+}
+
+export function matchM3uLibraryEntryDetailed(
   entry: string,
   tracks: Track[],
-): Track | undefined {
+  extinfTitle?: string,
+): M3uMatchResult {
   const trimmed = entry.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed) return { track: undefined, matchType: 'none', ambiguous: false };
 
   const rawLower = trimmed.toLocaleLowerCase();
   const decodedLower = safeDecodeUriComponent(trimmed).toLocaleLowerCase();
   const rawName = rawLower.replace(/\\/g, '/').split(/[?#]/)[0].split('/').pop() ?? rawLower;
   const decodedName = normalizedBasename(trimmed);
 
-  return (
-    tracks.find((track) => {
-      const source = track.sourceUri?.toLocaleLowerCase();
-      return source === rawLower || source === decodedLower;
-    }) ??
-    tracks.find((track) => {
-      const uri = track.uri.toLocaleLowerCase();
-      return uri === rawLower || uri === decodedLower;
-    }) ??
-    tracks.find((track) => {
-      const fileName = track.fileName.toLocaleLowerCase();
-      return fileName === rawLower || fileName === decodedLower;
-    }) ??
-    tracks.find((track) => {
-      const fileName = track.fileName.toLocaleLowerCase();
-      return (
-        (rawName.length > 0 && fileName === rawName) ||
-        (decodedName.length > 0 && fileName === decodedName)
-      );
-    }) ??
-    tracks.find(
-      (track) =>
-        Boolean(track.sourceUri) &&
-        decodedName.length > 0 &&
-        normalizedBasename(track.sourceUri ?? '') === decodedName,
-    )
-  );
+  const bySource = tracks.find((track) => {
+    const source = track.sourceUri?.toLocaleLowerCase();
+    return source === rawLower || source === decodedLower;
+  });
+  if (bySource) return { track: bySource, matchType: 'sourceUri', ambiguous: false };
+
+  const byUri = tracks.find((track) => {
+    const uri = track.uri.toLocaleLowerCase();
+    return uri === rawLower || uri === decodedLower;
+  });
+  if (byUri) return { track: byUri, matchType: 'uri', ambiguous: false };
+
+  const exactFileMatches = tracks.filter((track) => {
+    const fileName = track.fileName.toLocaleLowerCase();
+    return fileName === rawLower || fileName === decodedLower;
+  });
+  if (exactFileMatches.length === 1) {
+    return { track: exactFileMatches[0], matchType: 'fileName', ambiguous: false };
+  }
+
+  const basenameMatches = exactFileMatches.length > 1
+    ? exactFileMatches
+    : tracks.filter((track) => {
+        const fileName = track.fileName.toLocaleLowerCase();
+        const sourceBasename = track.sourceUri ? normalizedBasename(track.sourceUri) : '';
+        return (
+          (rawName.length > 0 && fileName === rawName) ||
+          (decodedName.length > 0 && fileName === decodedName) ||
+          (decodedName.length > 0 && sourceBasename === decodedName)
+        );
+      });
+
+  if (basenameMatches.length === 1) {
+    return { track: basenameMatches[0], matchType: 'basename', ambiguous: false };
+  }
+
+  if (basenameMatches.length > 1) {
+    const normalizedHint = extinfTitle ? normalizedTrackDisplayTitle(extinfTitle) : '';
+    if (normalizedHint) {
+      const hintMatches = basenameMatches.filter((track) => {
+        const combined = normalizedTrackDisplayTitle(`${track.artist} - ${track.title}`);
+        const titleOnly = normalizedTrackDisplayTitle(track.title);
+        return combined === normalizedHint || titleOnly === normalizedHint;
+      });
+      if (hintMatches.length === 1) {
+        return { track: hintMatches[0], matchType: 'extinf', ambiguous: false };
+      }
+    }
+    return {
+      track: undefined,
+      matchType: 'ambiguous',
+      ambiguous: true,
+      candidates: basenameMatches,
+    };
+  }
+
+  return { track: undefined, matchType: 'none', ambiguous: false };
+}
+
+export function matchM3uLibraryEntry(
+  entry: string,
+  tracks: Track[],
+): Track | undefined {
+  const result = matchM3uLibraryEntryDetailed(entry, tracks);
+  if (result.track) return result.track;
+  return result.matchType === 'ambiguous' ? result.candidates[0] : undefined;
+}
+
+/**
+ * Parses `[mm:ss.xx]` LRC timestamps into sorted timed lyric entries.
+ */
+export function parseLrcLyrics(lyricsText: string | undefined): LrcLine[] {
+  if (!lyricsText) return [];
+  const entries: LrcLine[] = [];
+  const tagPattern = /\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]/g;
+  for (const rawLine of lyricsText.split(/\r?\n/)) {
+    const matches = [...rawLine.matchAll(tagPattern)];
+    if (matches.length === 0) continue;
+    const text = rawLine.replace(tagPattern, '').trim();
+    if (!text) continue;
+    for (const match of matches) {
+      const minutes = Number(match[1]);
+      const seconds = Number(match[2]);
+      if (seconds >= 60) continue;
+      const fracRaw = match[3] ?? '0';
+      const fraction =
+        fracRaw.length === 3
+          ? Number(fracRaw) / 1000
+          : fracRaw.length === 2
+            ? Number(fracRaw) / 100
+            : Number(fracRaw) / 10;
+      const time = minutes * 60 + seconds + fraction;
+      if (Number.isFinite(time) && time >= 0) {
+        entries.push({ time, text });
+      }
+    }
+  }
+  return entries.sort((first, second) => first.time - second.time);
+}
+
+export function findActiveLrcIndex(lines: LrcLine[], currentTime: number): number {
+  if (lines.length === 0 || !Number.isFinite(currentTime) || currentTime < 0) {
+    return -1;
+  }
+  let activeIndex = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (lines[index].time <= currentTime + 0.05) {
+      activeIndex = index;
+    } else {
+      break;
+    }
+  }
+  return activeIndex;
+}
+
+export function parseReplayGainDb(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(-24, Math.min(18, value));
+  }
+  if (typeof value !== 'string') return undefined;
+  const match = /([+-]?\d+(?:\.\d+)?)\s*(?:db)?/i.exec(value.trim());
+  if (!match) return undefined;
+  const parsed = Number(match[1]);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.max(-24, Math.min(18, parsed));
+}
+
+export function replayGainToLinear(db: number | undefined): number {
+  if (db === undefined || !Number.isFinite(db)) return 1;
+  return Math.max(0.05, Math.min(4, Math.pow(10, db / 20)));
+}
+
+export function insertTrackNextInQueue(
+  queue: Track[],
+  currentTrackId: string | null,
+  track: Track,
+): Track[] {
+  if (track.unavailable === true) return queue;
+  const filtered = queue.filter((item) => item.id !== track.id && item.unavailable !== true);
+  if (!currentTrackId) return [track, ...filtered];
+  const currentIndex = filtered.findIndex((item) => item.id === currentTrackId);
+  if (currentIndex < 0) return [track, ...filtered];
+  return [
+    ...filtered.slice(0, currentIndex + 1),
+    track,
+    ...filtered.slice(currentIndex + 1),
+  ];
+}
+
+export function normalizeAbLoopBounds(
+  pointA: number | null,
+  pointB: number | null,
+  duration: number,
+): { a: number; b: number } | null {
+  if (
+    pointA === null ||
+    pointB === null ||
+    !Number.isFinite(pointA) ||
+    !Number.isFinite(pointB)
+  ) {
+    return null;
+  }
+  const maxEnd = duration > 0 ? duration : Math.max(pointA, pointB);
+  const clampedA = Math.max(0, Math.min(pointA, maxEnd));
+  const clampedB = Math.max(0, Math.min(pointB, maxEnd));
+  const a = Math.min(clampedA, clampedB);
+  const b = Math.max(clampedA, clampedB);
+  if (b - a < 0.25) return null;
+  return { a, b };
 }

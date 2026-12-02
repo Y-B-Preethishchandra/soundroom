@@ -104,8 +104,11 @@ test('repeat-all previous navigation wraps to the final track', () => {
   assert.equal(repeatAllPreviousIndex(0, 0), -1);
 });
 
-test('audio errors are classified by missing, permission, or unsupported cause', () => {
+test('audio errors are classified by missing, permission, network, unsupported, or unknown cause', () => {
   assert.equal(classifyAudioError({ name: 'NotFoundError', message: 'No such file' }), 'missing');
   assert.equal(classifyAudioError({ name: 'SecurityError', message: 'Permission denied' }), 'permission');
   assert.equal(classifyAudioError({ message: 'Audio codec is not supported' }), 'unsupported');
+  assert.equal(classifyAudioError({ message: 'Request timed out over network' }), 'network');
+  assert.equal(classifyAudioError({ message: 'Something unexpected happened' }), 'unknown');
+  assert.equal(classifyAudioError(null), 'unknown');
 });

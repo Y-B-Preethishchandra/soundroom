@@ -118,6 +118,9 @@ export function TrackOptionsSheet({
   onClose,
   onRestore,
   onAddToQueue,
+  onPlayNext,
+  onToggleFavorite,
+  onOpenBookmarks,
   onManagePlaylists,
   onEditMetadata,
   onViewDetails,
@@ -131,6 +134,9 @@ export function TrackOptionsSheet({
   onClose: () => void;
   onRestore: () => void;
   onAddToQueue: () => void;
+  onPlayNext?: () => void;
+  onToggleFavorite?: () => void;
+  onOpenBookmarks?: () => void;
   onManagePlaylists: () => void;
   onEditMetadata: () => void;
   onViewDetails: () => void;
@@ -166,7 +172,26 @@ export function TrackOptionsSheet({
             {track?.unavailable === true && (
               <Option label="Restore access / rescan" styles={styles} onPress={onRestore} />
             )}
-            <Option label="Add to queue" styles={styles} onPress={onAddToQueue} />
+            {onPlayNext && track?.unavailable !== true && (
+              <Option label="Play next" styles={styles} onPress={onPlayNext} />
+            )}
+            {track?.unavailable !== true && (
+              <Option label="Add to queue" styles={styles} onPress={onAddToQueue} />
+            )}
+            {onToggleFavorite && (
+              <Option
+                label={track?.favorite ? 'Remove from favorites' : 'Add to favorites'}
+                styles={styles}
+                onPress={onToggleFavorite}
+              />
+            )}
+            {onOpenBookmarks && (
+              <Option
+                label={`Bookmarks (${track?.bookmarks?.length ?? 0})`}
+                styles={styles}
+                onPress={onOpenBookmarks}
+              />
+            )}
             <Option
               label="Manage playlists"
               styles={styles}
@@ -232,17 +257,21 @@ function Option({
 export function SleepTimerSheet({
   visible,
   selectedMinutes,
+  stopAfterCurrentTrack = false,
   styles,
   onClose,
   onSelect,
+  onToggleStopAfterTrack,
 }: {
   visible: boolean;
   selectedMinutes: number;
+  stopAfterCurrentTrack?: boolean;
   styles: SheetStyles & {
     queueSheet: ViewStyle;
   };
   onClose: () => void;
   onSelect: (minutes: number) => void;
+  onToggleStopAfterTrack?: () => void;
 }) {
   return (
     <Modal
@@ -269,16 +298,34 @@ export function SleepTimerSheet({
             </Pressable>
           </View>
           <View style={styles.trackOptionsList}>
+            {onToggleStopAfterTrack && (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityState={{ selected: stopAfterCurrentTrack }}
+                onPress={onToggleStopAfterTrack}
+                style={styles.trackOption}
+              >
+                <Text style={styles.trackOptionText}>
+                  {stopAfterCurrentTrack ? '✓ Finish current song' : 'Finish current song'}
+                </Text>
+              </Pressable>
+            )}
             {[0, 15, 30, 45, 60].map((minutes) => (
               <Pressable
                 accessibilityRole="button"
-                accessibilityState={{ selected: selectedMinutes === minutes }}
+                accessibilityState={{ selected: selectedMinutes === minutes && !stopAfterCurrentTrack }}
                 key={minutes}
                 onPress={() => onSelect(minutes)}
                 style={styles.trackOption}
               >
                 <Text style={styles.trackOptionText}>
-                  {minutes === 0 ? 'Off' : `${minutes} minutes`}
+                  {minutes === 0
+                    ? selectedMinutes === 0 && !stopAfterCurrentTrack
+                      ? '✓ Off'
+                      : 'Off'
+                    : selectedMinutes === minutes
+                      ? `✓ ${minutes} minutes`
+                      : `${minutes} minutes`}
                 </Text>
               </Pressable>
             ))}

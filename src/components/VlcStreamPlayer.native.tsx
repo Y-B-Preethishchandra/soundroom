@@ -7,10 +7,13 @@ export default function VlcStreamPlayer({
   playbackOptions,
   paused,
   retryKey,
+  resizeMode = "contain",
+  selectedAudioTrackId,
   style,
   onError,
   onLoading,
   onPlaying,
+  onAudioTracksLoaded,
 }: VlcStreamPlayerProps) {
   const source = useMemo(() => {
     const headers = { ...(playbackOptions?.headers ?? {}) };
@@ -62,7 +65,8 @@ export default function VlcStreamPlayer({
       style={style}
       paused={paused}
       autoplay={!paused}
-      resizeMode="contain"
+      resizeMode={resizeMode}
+      audioTrack={selectedAudioTrackId}
       onError={() => {
         if (loadingTimer.current) clearTimeout(loadingTimer.current);
         loadingTimer.current = null;
@@ -72,7 +76,12 @@ export default function VlcStreamPlayer({
         onPlaying(false);
         onError("VLC could not play this stream.");
       }}
-      onLoad={() => onLoading(true)}
+      onLoad={(info) => {
+        onLoading(true);
+        if (onAudioTracksLoaded) {
+          onAudioTracksLoaded(info?.audioTracks ?? []);
+        }
+      }}
       onBuffering={() => onLoading(true)}
       onPlaying={() => {
         if (loadingTimer.current) clearTimeout(loadingTimer.current);

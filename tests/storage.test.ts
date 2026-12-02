@@ -8,7 +8,12 @@ import {
   SETTINGS_KEY,
   STORAGE_SCHEMA_KEY,
   STORAGE_SCHEMA_VERSION,
+  hashParentalPin,
+  isProgrammeReminder,
+  mergeRefreshedMediaSources,
   migrateStoredData,
+  parsePlayerSettings,
+  reorderIds,
   validateSerializedStorageSize,
 } from "../src/storage";
 import {
@@ -148,4 +153,71 @@ test("startup orphan chunk cleanup removes unreferenced chunks and enforces size
     () => validateSerializedStorageSize("x".repeat(101), "Saved playlists", 100),
     /exceed the local storage limit/,
   );
+});
+
+test("reorders IDs, hashes parental PINs deterministically, and validates reminders and settings", () => {
+  assert.deepEqual(reorderIds(["c1", "c2", "c3"], "c2", -1), ["c2", "c1", "c3"]);
+  assert.deepEqual(reorderIds(["c1", "c2", "c3"], "c1", -1), ["c1", "c2", "c3"]);
+  assert.deepEqual(reorderIds(["c1", "c2", "c3"], "c2", 1), ["c1", "c3", "c2"]);
+
+  assert.equal(hashParentalPin("1234"), hashParentalPin("1234"));
+  assert.notEqual(hashParentalPin("1234"), hashParentalPin("5678"));
+
+  assert.equal(
+    isProgrammeReminder({
+      id: "r1",
+      programmeId: "p1",
+      channelId: "ch1",
+      channelName: "News",
+      title: "Headline",
+      start: 2_000_000,
+    }),
+    true,
+  );
+  assert.equal(isProgrammeReminder({ id: "r1", start: "bad" }), false);
+
+  const parsedSettings = parsePlayerSettings(
+    JSON.stringify({
+      videoContentFit: "cover",
+      autoRefreshIntervalHours: 6,
+      reminderLeadMinutes: 10,
+      hiddenGroups: ["Adult", "Radio"],
+      recentChannelIds: ["ch2", "ch1"],
+      parentalPinHash: "abcd1234",
+      lockedSourceIds: ["src1"],
+    }),
+  );
+  assert.equal(parsedSettings.videoContentFit, "cover");
+  assert.equal(parsedSettings.autoRefreshIntervalHours, 6);
+  assert.equal(parsedSettings.reminderLeadMinutes, 10);
+  assert.deepEqual(parsedSettings.hiddenGroups, ["Adult", "Radio"]);
+  assert.deepEqual(parsedSettings.recentChannelIds, ["ch2", "ch1"]);
+  assert.equal(parsedSettings.parentalPinHash, "abcd1234");
+  assert.deepEqual(parsedSettings.lockedSourceIds, ["src1"]);
+});
+
+test("mergeRefreshedMediaSources preserves concurrent edits, additions, deletions, and renames", () => {
+  const fetchedSnapshots = [
+    { id: "s1", name: "Sports", url: "https://example.com/s1.m3u", cachedContents: "old1", cachedAt: 10 },
+    { id: "s2", name: "News", url: "https://example.com/s2.m3u", cachedContents: "old2", cachedAt: 10 },
+    { id: "s3", name: "Deleted", url: "https://example.com/s3.m3u", cachedContents: "old3", cachedAt: 10 },
+  ];
+  const liveSources = [
+    { id: "s1", name: "Sports HD", url: "https://example.com/s1.m3u", cachedContents: "old1", cachedAt: 10 },
+    { id: "s2", name: "News", url: "https://example.com/s2-updated.m3u", cachedContents: "user-edit", cachedAt: 15 },
+    { id: "s4", name: "Added During Refresh", url: "https://example.com/s4.m3u" },
+  ];
+  const refreshed = new Map([
+    ["s1", { id: "s1", name: "Sports", url: "https://example.com/s1.m3u", cachedContents: "new1", cachedAt: 20 }],
+    ["s2", { id: "s2", name: "News", url: "https://example.com/s2.m3u", cachedContents: "stale2", cachedAt: 20 }],
+    ["s3", { id: "s3", name: "Deleted", url: "https://example.com/s3.m3u", cachedContents: "new3", cachedAt: 20 }],
+  ]);
+
+  const { nextSources, changed } = mergeRefreshedMediaSources(liveSources, fetchedSnapshots, refreshed);
+  assert.equal(changed, true);
+  assert.deepEqual(nextSources, [
+    { id: "s1", name: "Sports HD", url: "https://example.com/s1.m3u", cachedContents: "new1", cachedAt: 20 },
+    { id: "s2", name: "News", url: "https://example.com/s2-updated.m3u", cachedContents: "user-edit", cachedAt: 15 },
+    { id: "s4", name: "Added During Refresh", url: "https://example.com/s4.m3u" },
+  ]);
 });

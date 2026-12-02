@@ -72,6 +72,43 @@ export function getUnsupportedPlaybackOptionError(
   return null;
 }
 
+export function classifyWebPlaybackError(
+  url: string,
+  {
+    pageProtocol,
+    playerErrorMessage,
+  }: {
+    pageProtocol?: string;
+    playerErrorMessage?: string;
+  } = {},
+): string {
+  const normalizedUrl = url.trim().toLowerCase();
+  if (normalizedUrl.startsWith("srt:") || normalizedUrl.startsWith("rtmp:")) {
+    return "SRT and RTMP streams require native VLC and cannot play in a web browser.";
+  }
+  if (
+    pageProtocol?.toLowerCase() === "https:" &&
+    normalizedUrl.startsWith("http://")
+  ) {
+    return "Blocked by browser mixed-content security: an HTTP stream cannot load on an HTTPS page. Use an HTTPS URL or open the native app.";
+  }
+  const detail = playerErrorMessage?.trim().toLowerCase() ?? "";
+  if (
+    /codec|format|source|not supported|demux|decode|media_err_src_not_supported/.test(
+      detail,
+    )
+  ) {
+    return "This stream uses a codec or format not supported by the browser. Open the native app for VLC playback.";
+  }
+  if (/cors|access-control|network|fetch|timeout|timed out|403|401|blocked/.test(detail)) {
+    return "Could not load stream in the browser due to CORS, network timeout, or access restrictions. Try another source or open the native app.";
+  }
+  if (normalizedUrl.startsWith("http://") || normalizedUrl.startsWith("https://")) {
+    return "This stream could not play in the browser (possible CORS restriction, unsupported codec, or network failure). Try the native app for VLC playback.";
+  }
+  return "This stream protocol is not supported by the web player.";
+}
+
 export type ParsedM3u = {
   channels: Channel[];
   invalidStreams: number;
@@ -231,7 +268,7 @@ export function parseM3uEntries(
         country: attributes["tvg-country"] || attributes["country"] ||
           undefined,
         language: attributes["tvg-language"] || attributes["language"] ||
-          undefined,
+          attributes["lang"] || undefined,
       };
       continue;
     }

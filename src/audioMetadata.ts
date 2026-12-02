@@ -5,10 +5,11 @@ import BlobFileReader from 'jsmediatags/build2/BlobFileReader';
 import MediaFileReader from 'jsmediatags/build2/MediaFileReader';
 
 import type { Track, TrackMetadata } from './musicTypes';
+import { parseLrcLyrics, parseReplayGainDb } from './musicUtils';
 import { saveWebArtwork } from '../webAudioLibrary';
 import { withTimeout } from './withTimeout';
 
-export const TRACK_METADATA_VERSION = 5;
+export const TRACK_METADATA_VERSION = 6;
 
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MAX_ARTWORK_BYTES = 12 * 1024 * 1024;
@@ -385,20 +386,63 @@ export async function readTrackMetadata(
   const knownAliases = new Set(
     TAG_FIELDS.flatMap(({ aliases }) => aliases.map((alias) => alias.toLowerCase())),
   );
+  let rawReplayGain: unknown;
+  let rawAlbumGain: unknown;
   for (const [key, rawValue] of Object.entries(tags)) {
+    const tag = rawValue as { description?: unknown; data?: unknown } | null;
+    const description =
+      typeof tag?.description === 'string' ? tag.description.trim() : undefined;
+    const normalizedKey = key.toLowerCase();
+    const normalizedDesc = description?.toLowerCase();
+    if (
+      normalizedKey === 'replaygain_track_gain' ||
+      normalizedKey === 'txxx:replaygain_track_gain' ||
+      normalizedDesc === 'replaygain_track_gain'
+    ) {
+      rawReplayGain = tag && 'data' in tag ? tag.data : rawValue;
+    } else if (
+      normalizedKey === 'replaygain_album_gain' ||
+      normalizedKey === 'txxx:replaygain_album_gain' ||
+      normalizedDesc === 'replaygain_album_gain'
+    ) {
+      rawAlbumGain = tag && 'data' in tag ? tag.data : rawValue;
+    }
     if (key.toLowerCase() === 'picture' || knownAliases.has(key.toLowerCase())) continue;
     const value = tagText(rawValue);
     if (!value) continue;
-    const tag = rawValue as { description?: unknown } | null;
-    const description =
-      typeof tag?.description === 'string' ? tag.description.trim() : undefined;
-    const normalizedKey = key.replace(/^(©|_)/, '').replace(/[_-]+/g, ' ').trim();
+    const formattedKey = key.replace(/^(©|_)/, '').replace(/[_-]+/g, ' ').trim();
     const label =
       TAG_ALIAS_LABELS.get(key.toLowerCase()) ??
       (description && description.length > 0
         ? description
-        : normalizedKey || key);
+        : formattedKey || key);
     if (!(label in metadata)) metadata[label] = value;
+  }
+
+  const replayGainDb = parseReplayGainDb(rawReplayGain) ?? parseReplayGainDb(rawAlbumGain);
+  let resolvedLyrics = metadata.Lyrics;
+  if (
+    Platform.OS !== 'web' &&
+    file instanceof File &&
+    file.uri &&
+    !file.uri.startsWith('content://') &&
+    parseLrcLyrics(resolvedLyrics).length === 0
+  ) {
+    const lrcUri = file.uri.replace(/\.[^/.?#]+(?=[?#]|$)/, '.lrc');
+    if (lrcUri !== file.uri) {
+      try {
+        const lrcFile = new File(lrcUri);
+        if (lrcFile.exists) {
+          const sidecar = (await lrcFile.text()).trim();
+          if (sidecar) {
+            resolvedLyrics = sidecar;
+            metadata.Lyrics = sidecar;
+          }
+        }
+      } catch {
+        // Sidecar .lrc lookup is best-effort.
+      }
+    }
   }
 
   const artworkUri =
@@ -423,7 +467,8 @@ export async function readTrackMetadata(
     albumArtist: metadata['Album artist'] || artist,
     composer: metadata.Composer,
     genre: metadata.Genre,
-    lyrics: metadata.Lyrics,
+    lyrics: resolvedLyrics,
+    replayGainDb,
     artworkUri,
     metadata,
     metadataVersion: TRACK_METADATA_VERSION,

@@ -48,6 +48,81 @@ export function normalizeGuideIdentity(value: string): string {
   return identityVariants(value)[0] ?? "";
 }
 
+export type GuideMatchResolution = {
+  matches: GuideChannel[];
+  matchType: "exact-id" | "variant-id" | "name" | "none";
+  ambiguous: boolean;
+};
+
+/**
+ * Resolves XMLTV guide channels with explicit priority:
+ * 1) Exact normalized `tvgId` === `guideChannel.id`
+ * 2) Normalized ID variant overlap
+ * 3) Normalized channel name overlap (flagging multi-ID ambiguity)
+ */
+export function findGuideChannelMatches(
+  playlistChannel: { name: string; tvgId?: string },
+  guideChannels: readonly GuideChannel[],
+): GuideMatchResolution {
+  if (guideChannels.length === 0) {
+    return { matches: [], matchType: "none", ambiguous: false };
+  }
+
+  const playlistId = playlistChannel.tvgId
+    ? normalizeIdentity(playlistChannel.tvgId)
+    : "";
+  if (playlistId) {
+    const exactIdMatches = guideChannels.filter((guideChannel) =>
+      normalizeIdentity(guideChannel.id) === playlistId
+    );
+    if (exactIdMatches.length > 0) {
+      return {
+        matches: exactIdMatches,
+        matchType: "exact-id",
+        ambiguous: false,
+      };
+    }
+
+    const playlistIdVariants = new Set(identityVariants(playlistChannel.tvgId ?? ""));
+    const variantIdMatches = guideChannels.filter((guideChannel) =>
+      identityVariants(guideChannel.id).some((idVariant) =>
+        playlistIdVariants.has(idVariant)
+      )
+    );
+    if (variantIdMatches.length > 0) {
+      const distinctIds = new Set(
+        variantIdMatches.map((channel) => normalizeIdentity(channel.id)),
+      );
+      return {
+        matches: variantIdMatches,
+        matchType: "variant-id",
+        ambiguous: distinctIds.size > 1,
+      };
+    }
+  }
+
+  const playlistNames = new Set(identityVariants(playlistChannel.name));
+  if (playlistNames.size > 0) {
+    const nameMatches = guideChannels.filter((guideChannel) =>
+      identityVariants(guideChannel.name).some((name) =>
+        playlistNames.has(name)
+      )
+    );
+    if (nameMatches.length > 0) {
+      const distinctIds = new Set(
+        nameMatches.map((channel) => normalizeIdentity(channel.id)),
+      );
+      return {
+        matches: nameMatches,
+        matchType: "name",
+        ambiguous: distinctIds.size > 1,
+      };
+    }
+  }
+
+  return { matches: [], matchType: "none", ambiguous: false };
+}
+
 export function guideChannelMatches(
   playlistChannel: { name: string; tvgId?: string },
   guideChannel: GuideChannel,
@@ -243,4 +318,49 @@ export function parseXmltv(contents: string, sourceId: string): ParsedGuide {
     throw new Error("No XMLTV channels or programmes found in this guide.");
   }
   return { channels, programmes };
+}
+
+export type LiveProgrammeEntry = {
+  channel: { id: string; name: string; tvgId?: string; group?: string; sourceId: string };
+  programme: Programme;
+};
+
+export function getLiveProgrammesNow(
+  loadedGuides: { channels: GuideChannel[]; programmes: Programme[] }[],
+  channels: { id: string; name: string; tvgId?: string; group?: string; sourceId: string; streamError?: string }[],
+  now = Date.now(),
+): LiveProgrammeEntry[] {
+  if (loadedGuides.length === 0 || channels.length === 0) return [];
+  const activeProgrammesByGuideChannel = new Map<string, Programme>();
+  for (const guide of loadedGuides) {
+    for (const programme of guide.programmes) {
+      if (programme.start <= now && programme.stop > now) {
+        const key = `${programme.sourceId}:${programme.channelId}`;
+        if (!activeProgrammesByGuideChannel.has(key)) {
+          activeProgrammesByGuideChannel.set(key, programme);
+        }
+      }
+    }
+  }
+  if (activeProgrammesByGuideChannel.size === 0) return [];
+
+  const entries: LiveProgrammeEntry[] = [];
+  for (const channel of channels) {
+    if (channel.streamError) continue;
+    let matchedProgramme: Programme | undefined;
+    for (const guide of loadedGuides) {
+      const resolution = findGuideChannelMatches(channel, guide.channels);
+      for (const matchedGuideChannel of resolution.matches) {
+        matchedProgramme = activeProgrammesByGuideChannel.get(
+          `${matchedGuideChannel.sourceId}:${matchedGuideChannel.id}`,
+        );
+        if (matchedProgramme) break;
+      }
+      if (matchedProgramme) break;
+    }
+    if (matchedProgramme) {
+      entries.push({ channel, programme: matchedProgramme });
+    }
+  }
+  return entries.sort((a, b) => a.channel.name.localeCompare(b.channel.name));
 }

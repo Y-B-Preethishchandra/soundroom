@@ -50,7 +50,7 @@ function repeatAllPreviousIndex(queueLength, currentIndex) {
 }
 
 function classifyAudioError(error) {
-  if (typeof error !== 'object' || error === null) return 'missing';
+  if (typeof error !== 'object' || error === null) return 'unknown';
   const message = `${error.message ?? ''} ${error.name ?? ''}`.toLocaleLowerCase();
   if (/permission|denied|secure|authorization|eacces|unauthorized/.test(message)) {
     return 'permission';
@@ -58,10 +58,13 @@ function classifyAudioError(error) {
   if (/missing|not found|enoent|does not exist|no such file|unavailable|revoked/.test(message)) {
     return 'missing';
   }
+  if (/network|timeout|timed out|offline|connection|econn|http/.test(message)) {
+    return 'network';
+  }
   if (/unsupported|codec|format|decode|not supported|invalid/.test(message)) {
     return 'unsupported';
   }
-  return 'unsupported';
+  return 'unknown';
 }
 
 function validateMetadataNumber(value, label, max) {

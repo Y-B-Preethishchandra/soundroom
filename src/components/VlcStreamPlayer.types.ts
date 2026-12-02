@@ -9,8 +9,11 @@ export type VlcStreamPlayerProps = {
   };
   paused: boolean;
   retryKey: number;
+  resizeMode?: "contain" | "cover" | "fill";
+  selectedAudioTrackId?: number;
   style: StyleProp<ViewStyle>;
   onError: (message: string) => void;
   onLoading: (loading: boolean) => void;
   onPlaying: (playing: boolean) => void;
+  onAudioTracksLoaded?: (tracks: { id: number; name: string }[]) => void;
 };

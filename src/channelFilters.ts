@@ -1,9 +1,9 @@
 import type { Channel } from "./playlist";
 
 export type ChannelSortOrder = "asc" | "desc";
-export type ChannelMetadataField = "country" | "language";
+export type ChannelMetadataField = "country" | "language" | "group";
 
-function normalizeText(value: string): string {
+export function normalizeChannelFilterText(value: string): string {
   return value
     .normalize("NFKD")
     .replace(/[\u0300-\u036f]/g, "")
@@ -13,8 +13,104 @@ function normalizeText(value: string): string {
     .replace(/\s+/g, " ");
 }
 
+const normalizeText = normalizeChannelFilterText;
+
+const COUNTRY_ALIAS_KEYS: Record<string, string> = {
+  us: "country:us",
+  usa: "country:us",
+  "united states": "country:us",
+  "united states of america": "country:us",
+  uk: "country:gb",
+  gb: "country:gb",
+  gbr: "country:gb",
+  "united kingdom": "country:gb",
+  "great britain": "country:gb",
+  ca: "country:ca",
+  can: "country:ca",
+  canada: "country:ca",
+  au: "country:au",
+  aus: "country:au",
+  australia: "country:au",
+  de: "country:de",
+  deu: "country:de",
+  ger: "country:de",
+  germany: "country:de",
+  fr: "country:fr",
+  fra: "country:fr",
+  fre: "country:fr",
+  france: "country:fr",
+  es: "country:es",
+  esp: "country:es",
+  spain: "country:es",
+  it: "country:it",
+  ita: "country:it",
+  italy: "country:it",
+  in: "country:in",
+  ind: "country:in",
+  india: "country:in",
+  jp: "country:jp",
+  jpn: "country:jp",
+  japan: "country:jp",
+  br: "country:br",
+  bra: "country:br",
+  brazil: "country:br",
+  mx: "country:mx",
+  mex: "country:mx",
+  mexico: "country:mx",
+};
+
+const LANGUAGE_ALIAS_KEYS: Record<string, string> = {
+  en: "lang:en",
+  eng: "lang:en",
+  english: "lang:en",
+  es: "lang:es",
+  spa: "lang:es",
+  spanish: "lang:es",
+  espanol: "lang:es",
+  fr: "lang:fr",
+  fra: "lang:fr",
+  fre: "lang:fr",
+  french: "lang:fr",
+  francais: "lang:fr",
+  de: "lang:de",
+  deu: "lang:de",
+  ger: "lang:de",
+  german: "lang:de",
+  deutsch: "lang:de",
+  pt: "lang:pt",
+  por: "lang:pt",
+  portuguese: "lang:pt",
+  it: "lang:it",
+  ita: "lang:it",
+  italian: "lang:it",
+  ar: "lang:ar",
+  ara: "lang:ar",
+  arabic: "lang:ar",
+  hi: "lang:hi",
+  hin: "lang:hi",
+  hindi: "lang:hi",
+  zh: "lang:zh",
+  zho: "lang:zh",
+  chi: "lang:zh",
+  chinese: "lang:zh",
+  ja: "lang:ja",
+  jpn: "lang:ja",
+  japanese: "lang:ja",
+  ko: "lang:ko",
+  kor: "lang:ko",
+  korean: "lang:ko",
+};
+
+function canonicalMetadataKey(field: ChannelMetadataField, value: string): string {
+  const normalized = normalizeText(value);
+  if (!normalized) return "";
+  if (field === "country") return COUNTRY_ALIAS_KEYS[normalized] ?? normalized;
+  if (field === "language") return LANGUAGE_ALIAS_KEYS[normalized] ?? normalized;
+  return normalized;
+}
+
 function metadataValues(value: string | undefined): string[] {
-  return value?.split(/[,;|]/).map((part) => part.trim()).filter(Boolean) ??
+  return value?.split(/[,;|/]/).map((part) => part.trim()).filter(Boolean) ??
     [];
 }
 
@@ -109,7 +205,7 @@ export function getChannelMetadataOptions(
   const uniqueValues = new Map<string, string>();
   for (const channel of channels) {
     for (const value of metadataValues(channel[field])) {
-      const key = normalizeText(value);
+      const key = canonicalMetadataKey(field, value);
       if (key && !uniqueValues.has(key)) uniqueValues.set(key, value);
     }
   }
@@ -124,12 +220,15 @@ export type ChannelViewFilters = {
   query: string;
   country: string | null;
   language: string | null;
+  group?: string | null;
+  hiddenGroups?: readonly string[];
   sortOrder: ChannelSortOrder;
 };
 
 export type ChannelView = {
   countryOptions: string[];
   languageOptions: string[];
+  groupOptions: string[];
   visibleChannels: Channel[];
 };
 
@@ -142,24 +241,37 @@ export function filterAndSortChannels(
     numeric: true,
     sensitivity: "base",
   });
+  const hiddenGroupSet = new Set(
+    (filters.hiddenGroups ?? []).map(normalizeText).filter(Boolean),
+  );
   const matchesMetadata = (
+    field: ChannelMetadataField,
     value: string | undefined,
-    selectedValue: string | null,
+    selectedValue: string | null | undefined,
   ) =>
+    selectedValue === undefined ||
     selectedValue === null ||
     metadataValues(value).some(
       (metadataValue) =>
-        normalizeText(metadataValue) === normalizeText(selectedValue),
+        canonicalMetadataKey(field, metadataValue) ===
+          canonicalMetadataKey(field, selectedValue),
     );
 
   return channels
     .filter((channel) => {
+      if (hiddenGroupSet.size > 0) {
+        const channelGroups = metadataValues(channel.group).map(normalizeText);
+        if (channelGroups.some((groupName) => hiddenGroupSet.has(groupName))) {
+          return false;
+        }
+      }
       const matchesName = !query ||
         fuzzyChannelNameMatch(channel.name, query) ||
         normalizeText(channel.group ?? "").includes(query);
       return matchesName &&
-        matchesMetadata(channel.country, filters.country) &&
-        matchesMetadata(channel.language, filters.language);
+        matchesMetadata("country", channel.country, filters.country) &&
+        matchesMetadata("language", channel.language, filters.language) &&
+        matchesMetadata("group", channel.group, filters.group);
     })
     .sort((first, second) => {
       const nameOrder = collator.compare(first.name, second.name);
@@ -178,9 +290,20 @@ export function deriveChannelView(
   const sourceChannels = activeSourceId === "all"
     ? channels
     : channels.filter((channel) => channel.sourceId === activeSourceId);
+  const hiddenGroupSet = new Set(
+    (filters.hiddenGroups ?? []).map(normalizeText).filter(Boolean),
+  );
+  const unhiddenChannels = hiddenGroupSet.size === 0
+    ? sourceChannels
+    : sourceChannels.filter((channel) =>
+      !metadataValues(channel.group).some((part) =>
+        hiddenGroupSet.has(normalizeText(part))
+      )
+    );
   return {
-    countryOptions: getChannelMetadataOptions(sourceChannels, "country"),
-    languageOptions: getChannelMetadataOptions(sourceChannels, "language"),
+    countryOptions: getChannelMetadataOptions(unhiddenChannels, "country"),
+    languageOptions: getChannelMetadataOptions(unhiddenChannels, "language"),
+    groupOptions: getChannelMetadataOptions(sourceChannels, "group"),
     visibleChannels: filterAndSortChannels(sourceChannels, filters),
   };
 }

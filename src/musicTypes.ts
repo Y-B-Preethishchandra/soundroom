@@ -1,5 +1,24 @@
 import type { MusicAiTag } from '../musicAiTypes';
 
+export type TrackBookmark = {
+  id: string;
+  label: string;
+  position: number;
+  createdAt: number;
+};
+
+export type LrcLine = {
+  time: number;
+  text: string;
+};
+
+export type CustomEqualizerPreset = {
+  id: string;
+  name: string;
+  bands: number[];
+  routeName?: string;
+};
+
 export type Track = {
   id: string;
   fileName: string;
@@ -9,6 +28,9 @@ export type Track = {
   sourceUri?: string;
   unavailable?: boolean;
   unavailableReason?: 'missing' | 'permission' | 'unsupported';
+  favorite?: boolean;
+  bookmarks?: TrackBookmark[];
+  replayGainDb?: number;
   duration?: number;
   lyrics?: string;
   playCount?: number;
@@ -64,6 +86,7 @@ export type TrackMetadata = Pick<
   | 'composer'
   | 'genre'
   | 'lyrics'
+  | 'replayGainDb'
   | 'metadata'
   | 'metadataVersion'
   | 'metadataLoaded'

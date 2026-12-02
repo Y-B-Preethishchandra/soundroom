@@ -60,7 +60,9 @@ function runTransaction<T>(
         const transaction = database.transaction(STORE_NAME, mode);
         const request = operation(transaction.objectStore(STORE_NAME));
         let result: T;
-        request.onsuccess = () => {
+        const operationOnSuccess = request.onsuccess;
+        request.onsuccess = (event) => {
+          operationOnSuccess?.call(request, event);
           result = request.result;
         };
         request.onerror = () => reject(request.error ?? new Error('Browser music storage request failed.'));
@@ -190,37 +192,41 @@ export async function removeWebAudio(id: string) {
 }
 
 export async function reconcileWebAudioLibrary(trackIds: string[]) {
-  await runTransaction('readwrite', (store) => {
-    const validKeys = new Set(trackIds);
-    const request = store.getAllKeys();
-    request.onsuccess = () => {
-      const keySet = new Set(
-        request.result.filter((key): key is string => typeof key === 'string'),
-      );
-      const retainedTrackIds = new Set(
-        [...validKeys].filter((id) => keySet.has(id) && keySet.has(`${WEB_METADATA_PREFIX}${id}`)),
-      );
-      for (const key of request.result) {
-        if (typeof key !== 'string') continue;
-        const isTrackKey = retainedTrackIds.has(key);
-        const isArtworkKey = key.startsWith('web-artwork:')
-          && retainedTrackIds.has(key.slice('web-artwork:'.length));
-        const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
-          && retainedTrackIds.has(key.slice('web-custom-artwork:'.length));
-        const isMetadataKey = (() => {
-          if (!key.startsWith(WEB_METADATA_PREFIX)) return false;
-          const suffix = key.slice(WEB_METADATA_PREFIX.length);
-          if (suffix.startsWith('artwork:')) {
-            return retainedTrackIds.has(suffix.slice('artwork:'.length));
-          }
-          if (suffix.startsWith('custom-artwork:')) {
-            return retainedTrackIds.has(suffix.slice('custom-artwork:'.length));
-          }
-          return retainedTrackIds.has(suffix);
-        })();
-        if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey && !isMetadataKey) store.delete(key);
-      }
-    };
-    return request;
-  });
+  try {
+    await runTransaction('readwrite', (store) => {
+      const validKeys = new Set(trackIds);
+      const request = store.getAllKeys();
+      request.onsuccess = () => {
+        const keySet = new Set(
+          request.result.filter((key): key is string => typeof key === 'string'),
+        );
+        const retainedTrackIds = new Set(
+          [...validKeys].filter((id) => keySet.has(id) && keySet.has(`${WEB_METADATA_PREFIX}${id}`)),
+        );
+        for (const key of request.result) {
+          if (typeof key !== 'string') continue;
+          const isTrackKey = retainedTrackIds.has(key);
+          const isArtworkKey = key.startsWith('web-artwork:')
+            && retainedTrackIds.has(key.slice('web-artwork:'.length));
+          const isCustomArtworkKey = key.startsWith('web-custom-artwork:')
+            && retainedTrackIds.has(key.slice('web-custom-artwork:'.length));
+          const isMetadataKey = (() => {
+            if (!key.startsWith(WEB_METADATA_PREFIX)) return false;
+            const suffix = key.slice(WEB_METADATA_PREFIX.length);
+            if (suffix.startsWith('artwork:')) {
+              return retainedTrackIds.has(suffix.slice('artwork:'.length));
+            }
+            if (suffix.startsWith('custom-artwork:')) {
+              return retainedTrackIds.has(suffix.slice('custom-artwork:'.length));
+            }
+            return retainedTrackIds.has(suffix);
+          })();
+          if (!isTrackKey && !isArtworkKey && !isCustomArtworkKey && !isMetadataKey) store.delete(key);
+        }
+      };
+      return request;
+    });
+  } catch (error) {
+    throw describeIndexedDbError(error);
+  }
 }

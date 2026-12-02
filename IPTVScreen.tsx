@@ -1,5 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useEvent } from "expo";
+import * as DocumentPicker from "expo-document-picker";
+import { File } from "expo-file-system";
 import * as Network from "expo-network";
 import { StatusBar } from "expo-status-bar";
 import {
@@ -12,6 +14,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -28,6 +31,7 @@ import Pressable from "./src/TVFocusablePressable";
 import VlcStreamPlayer from "./src/components/VlcStreamPlayer";
 import {
   type Channel,
+  classifyWebPlaybackError,
   getUnsupportedPlaybackOptionError,
   type PlaylistSource,
   resolveDrmType,
@@ -42,24 +46,36 @@ import {
   type ChannelMetadataField,
   type ChannelSortOrder,
 } from "./src/channelFilters";
+import { decompressGzipToText, isGzipBytes } from "./src/gzip";
 import {
+  findGuideChannelMatches,
+  getLiveProgrammesNow,
   type GuideChannel,
   type GuideSource,
-  guideChannelMatches,
+  type LiveProgrammeEntry,
   parseXmltv,
   type Programme,
 } from "./src/guide";
 import {
+  type AutoRefreshIntervalHours,
   FAVORITES_KEY,
   GUIDES_KEY,
+  hashParentalPin,
+  isProgrammeReminder,
   MAX_NATIVE_SERIALIZED_IPTV_CHARS,
   MAX_WEB_SERIALIZED_IPTV_CHARS,
+  mergeRefreshedMediaSources,
   migrateStoredData,
   PLAYLISTS_KEY,
+  type ProgrammeReminder,
+  REMINDERS_KEY,
+  type ReminderLeadMinutes,
+  reorderIds,
   SETTINGS_KEY,
   STORAGE_SCHEMA_KEY,
   validateSerializedStorageSize,
   type PlayerSettings,
+  type VideoContentFitMode,
 } from "./src/storage";
 import {
   cleanupOrphanPersistentChunks,
@@ -143,6 +159,14 @@ async function fetchText(url: string, name: string): Promise<string> {
     const response = await fetch(url, { signal: controller.signal });
     if (!response.ok) {
       throw new Error(`Server returned ${response.status} for "${name}".`);
+    }
+    const contentType = response.headers?.get?.("content-type")?.toLocaleLowerCase() ?? "";
+    if (url.toLocaleLowerCase().includes(".gz") || contentType.includes("gzip")) {
+      const buffer = await response.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      return isGzipBytes(bytes)
+        ? decompressGzipToText(bytes)
+        : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
     }
     return await response.text();
   } catch (error) {
@@ -267,12 +291,20 @@ export default function IPTVScreen({
   settings,
   onSettingsChange,
   theme,
+  sleepTimerRemainingMinutes = 0,
+  sleepTimerPauseVersion = 0,
+  onOpenSleepTimer,
+  onActivateTab,
 }: {
   active: boolean;
   bottomInset: number;
   settings: PlayerSettings;
   onSettingsChange: (settings: PlayerSettings) => void;
   theme: ThemeMode;
+  sleepTimerRemainingMinutes?: number;
+  sleepTimerPauseVersion?: number;
+  onOpenSleepTimer?: () => void;
+  onActivateTab?: () => void;
 }) {
   const [sources, setSources] = useState<PlaylistSource[]>([]);
   const sourcesRef = useRef<PlaylistSource[]>([]);
@@ -282,6 +314,7 @@ export default function IPTVScreen({
   const favoriteWriteQueueRef = useRef(Promise.resolve());
   const sourceWriteQueueRef = useRef(Promise.resolve());
   const guideWriteQueueRef = useRef(Promise.resolve());
+  const reminderWriteQueueRef = useRef(Promise.resolve());
   const [guideSources, setGuideSources] = useState<GuideSource[]>([]);
   const guideSourcesRef = useRef<GuideSource[]>([]);
   const [loadedGuides, setLoadedGuides] = useState<LoadedGuide[]>([]);
@@ -296,17 +329,43 @@ export default function IPTVScreen({
   const [channelSortOrder, setChannelSortOrder] = useState<ChannelSortOrder>(
     "asc",
   );
+  const [groupFilter, setGroupFilter] = useState<string | null>(null);
   const [countryFilter, setCountryFilter] = useState<string | null>(null);
   const [languageFilter, setLanguageFilter] = useState<string | null>(null);
+  const [groupOptions, setGroupOptions] = useState<string[]>([]);
   const [countryOptions, setCountryOptions] = useState<string[]>([]);
   const [languageOptions, setLanguageOptions] = useState<string[]>([]);
   const [visibleChannels, setVisibleChannels] = useState<Channel[]>([]);
   const [filterPicker, setFilterPicker] = useState<ChannelFilterPicker | null>(
     null,
   );
-  const [playerMenu, setPlayerMenu] = useState<"speed" | "subtitles" | null>(
-    null,
+  const [playerMenu, setPlayerMenu] = useState<
+    "speed" | "subtitles" | "audio" | "fit" | null
+  >(null);
+  const [utilityModal, setUtilityModal] = useState<
+    "whatsOn" | "tools" | null
+  >(null);
+  const [vlcAudioTracks, setVlcAudioTracks] = useState<
+    { id: number; name: string }[]
+  >([]);
+  const [vlcAudioTrackId, setVlcAudioTrackId] = useState<number | undefined>(
+    undefined,
   );
+  const [reminders, setReminders] = useState<ProgrammeReminder[]>([]);
+  const remindersRef = useRef<ProgrammeReminder[]>([]);
+  const [parentalUnlocked, setParentalUnlocked] = useState(false);
+  const [pinInput, setPinInput] = useState("");
+  const [pinFormError, setPinFormError] = useState("");
+  const [channelNumberInput, setChannelNumberInput] = useState("");
+  const [whatsOnQuery, setWhatsOnQuery] = useState("");
+  const [showEpgOverlay, setShowEpgOverlay] = useState(false);
+  const [isCheckingStreams, setIsCheckingStreams] = useState(false);
+  const [streamHealthByChannelId, setStreamHealthByChannelId] = useState<
+    Record<string, "ok" | "fallback-ok" | "dead" | "vlc">
+  >({});
+  const streamCheckAbortRef = useRef<AbortController | null>(null);
+  const digitBufferRef = useRef("");
+  const digitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isAdding, setIsAdding] = useState(false);
   const [notice, setNotice] = useState("");
@@ -348,23 +407,45 @@ export default function IPTVScreen({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const networkState = Network.useNetworkState();
   const isOffline = networkState.isConnected === false;
+  const isOfflineRef = useRef(isOffline);
+  const pendingOnlineRefreshRef = useRef(false);
+  useEffect(() => {
+    isOfflineRef.current = isOffline;
+  }, [isOffline]);
 
-  const updateSettings = (patch: Partial<PlayerSettings>) => {
+  const updateSettings = useCallback((patch: Partial<PlayerSettings>) => {
     const next = { ...settingsRef.current, ...patch };
     settingsRef.current = next;
     onSettingsChange(next);
-  };
+  }, [onSettingsChange]);
 
   const selectSource = (
     activeSourceId: string,
     additionalSettings: Partial<PlayerSettings> = {},
   ) => {
     if (settingsRef.current.activeSourceId !== activeSourceId) {
+      setGroupFilter(null);
       setCountryFilter(null);
       setLanguageFilter(null);
     }
     updateSettings({ ...additionalSettings, activeSourceId });
   };
+
+  const selectChannel = useCallback((channelId: string | null) => {
+    if (!channelId) {
+      updateSettings({ selectedChannelId: null });
+      return;
+    }
+    const existingRecent = settingsRef.current.recentChannelIds ?? [];
+    const nextRecent = [
+      channelId,
+      ...existingRecent.filter((id) => id !== channelId),
+    ].slice(0, 12);
+    updateSettings({
+      selectedChannelId: channelId,
+      recentChannelIds: nextRecent,
+    });
+  }, [updateSettings]);
 
   useEffect(() => {
     settingsRef.current = settings;
@@ -454,34 +535,68 @@ export default function IPTVScreen({
     () => loadedSources.flatMap(({ channels }) => channels),
     [loadedSources],
   );
+  const isParentalLocked = Boolean(settings.parentalPinHash) && !parentalUnlocked;
+  const accessibleChannels = useMemo(() => {
+    if (!isParentalLocked) return allChannels;
+    const lockedSourceIds = new Set(settings.lockedSourceIds ?? []);
+    const lockedGroups = new Set(
+      (settings.lockedGroupKeys ?? []).map((group) => group.toLocaleLowerCase()),
+    );
+    return allChannels.filter(
+      (channel) =>
+        !lockedSourceIds.has(channel.sourceId) &&
+        (!channel.group || !lockedGroups.has(channel.group.toLocaleLowerCase())),
+    );
+  }, [allChannels, isParentalLocked, settings.lockedGroupKeys, settings.lockedSourceIds]);
+  const allGroupOptions = useMemo(() => {
+    const groups = new Map<string, string>();
+    for (const channel of accessibleChannels) {
+      const normalized = channel.group?.trim();
+      if (!normalized) continue;
+      const key = normalized.toLocaleLowerCase();
+      if (!groups.has(key)) groups.set(key, normalized);
+    }
+    return [...groups.values()].sort((a, b) => a.localeCompare(b));
+  }, [accessibleChannels]);
   useEffect(() => {
+    if (isLoading) return;
     const selectedChannelId = settingsRef.current.selectedChannelId;
     if (
       selectedChannelId &&
-      !allChannels.some((channel) => channel.id === selectedChannelId)
+      !accessibleChannels.some((channel) => channel.id === selectedChannelId)
     ) {
       updateSettings({ selectedChannelId: null });
     }
-  }, [allChannels]);
+  }, [accessibleChannels, isLoading, updateSettings]);
   const favoriteChannelIdSet = useMemo(
     () => new Set(favoriteChannelIds),
     [favoriteChannelIds],
   );
   const favoriteChannels = useMemo(() => {
-    return allChannels.filter((channel) =>
-      favoriteChannelIdSet.has(channel.id)
-    );
-  }, [allChannels, favoriteChannelIdSet]);
+    const byId = new Map(accessibleChannels.map((channel) => [channel.id, channel]));
+    return favoriteChannelIds
+      .map((id) => byId.get(id))
+      .filter((channel): channel is Channel => Boolean(channel));
+  }, [accessibleChannels, favoriteChannelIds]);
+  const recentChannels = useMemo(() => {
+    const byId = new Map(accessibleChannels.map((channel) => [channel.id, channel]));
+    return (settings.recentChannelIds ?? [])
+      .map((id) => byId.get(id))
+      .filter((channel): channel is Channel => Boolean(channel));
+  }, [accessibleChannels, settings.recentChannelIds]);
   useEffect(() => {
     let cancelled = false;
     const timeout = setTimeout(() => {
-      void processChannelView(allChannels, settings.activeSourceId, {
+      void processChannelView(accessibleChannels, settings.activeSourceId, {
         query: settings.search,
+        group: groupFilter,
         country: countryFilter,
         language: languageFilter,
+        hiddenGroups: settings.hiddenGroups,
         sortOrder: channelSortOrder,
       }).then((view) => {
         if (cancelled) return;
+        setGroupOptions(view.groupOptions);
         setCountryOptions(view.countryOptions);
         setLanguageOptions(view.languageOptions);
         setVisibleChannels(view.visibleChannels);
@@ -499,13 +614,25 @@ export default function IPTVScreen({
       clearTimeout(timeout);
     };
   }, [
-    allChannels,
+    accessibleChannels,
     channelSortOrder,
     countryFilter,
+    groupFilter,
     languageFilter,
     settings.activeSourceId,
+    settings.hiddenGroups,
     settings.search,
   ]);
+  useEffect(() => {
+    if (
+      groupFilter &&
+      !groupOptions.some(
+        (option) => option.toLocaleLowerCase() === groupFilter.toLocaleLowerCase(),
+      )
+    ) {
+      setGroupFilter(null);
+    }
+  }, [groupFilter, groupOptions]);
   useEffect(() => {
     if (
       countryFilter &&
@@ -527,7 +654,7 @@ export default function IPTVScreen({
     }
   }, [languageFilter, languageOptions]);
   const selectedChannel =
-    allChannels.find((channel) => channel.id === settings.selectedChannelId) ??
+    accessibleChannels.find((channel) => channel.id === settings.selectedChannelId) ??
       null;
   const channelOverride = selectedChannel &&
     playbackOverride?.channelId === selectedChannel.id
@@ -558,14 +685,20 @@ export default function IPTVScreen({
         : [],
     [selectedChannel],
   );
+  const guideMatchResolution = useMemo(() => {
+    if (!selectedChannel) {
+      return { matches: [] as GuideChannel[], matchType: "none" as const, ambiguous: false };
+    }
+    const allGuideChannels = loadedGuides.flatMap(({ channels }) => channels);
+    return findGuideChannelMatches(selectedChannel, allGuideChannels);
+  }, [loadedGuides, selectedChannel]);
+
   const programmeGuide = useMemo(() => {
-    if (!selectedChannel) return [];
+    if (!selectedChannel || guideMatchResolution.matches.length === 0) return [];
 
     const matchingIds = new Set(
-      loadedGuides.flatMap(({ channels }) =>
-        channels.filter((guideChannel) =>
-          guideChannelMatches(selectedChannel, guideChannel)
-        ).map((guideChannel) => `${guideChannel.sourceId}:${guideChannel.id}`)
+      guideMatchResolution.matches.map(
+        (guideChannel) => `${guideChannel.sourceId}:${guideChannel.id}`,
       ),
     );
     const now = Date.now();
@@ -577,7 +710,7 @@ export default function IPTVScreen({
       )
       .sort((a, b) => a.start - b.start)
       .slice(0, 4);
-  }, [loadedGuides, selectedChannel]);
+  }, [guideMatchResolution, loadedGuides, selectedChannel]);
 
   const player = useVideoPlayer(null, (videoPlayer) => {
     videoPlayer.staysActiveInBackground = true;
@@ -604,6 +737,14 @@ export default function IPTVScreen({
   );
   const { subtitleTrack } = useEvent(player, "subtitleTrackChange", {
     subtitleTrack: player.subtitleTrack,
+  });
+  const { availableAudioTracks } = useEvent(
+    player,
+    "availableAudioTracksChange",
+    { availableAudioTracks: player.availableAudioTracks },
+  );
+  const { audioTrack } = useEvent(player, "audioTrackChange", {
+    audioTrack: player.audioTrack,
   });
   const isPlaying = isUsingVlc ? vlcIsPlaying : nativeIsPlaying;
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -651,7 +792,12 @@ export default function IPTVScreen({
         setRecoveryMessage(
           isNativePlayerUrl(url)
             ? recoveryMessageText
-            : "This stream protocol is not supported by the web player.",
+            : classifyWebPlaybackError(url, {
+              pageProtocol:
+                typeof globalThis.location?.protocol === "string"
+                  ? globalThis.location.protocol
+                  : undefined,
+            }),
         );
         return false;
       }
@@ -751,6 +897,8 @@ export default function IPTVScreen({
     }
 
     setPlayerMenu(null);
+    setVlcAudioTracks([]);
+    setVlcAudioTrackId(undefined);
     if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
     retryTimerRef.current = null;
     retryAttemptRef.current = 0;
@@ -871,7 +1019,17 @@ export default function IPTVScreen({
           );
         }
       }, REQUEST_TIMEOUT_MS);
-      return;
+      return () => {
+        if (nativeLoadingTimerRef.current) {
+          clearTimeout(nativeLoadingTimerRef.current);
+          nativeLoadingTimerRef.current = null;
+        }
+      };
+    }
+
+    if (nativeLoadingTimerRef.current) {
+      clearTimeout(nativeLoadingTimerRef.current);
+      nativeLoadingTimerRef.current = null;
     }
 
     if (status === "readyToPlay") {
@@ -1005,7 +1163,16 @@ export default function IPTVScreen({
     }
 
     setRecoveryMessage(
-      "Could not recover this stream. Check the source or try again.",
+      classifyWebPlaybackError(
+        activeStreamUrlRef.current ?? selectedChannel.url,
+        {
+          pageProtocol:
+            typeof globalThis.location?.protocol === "string"
+              ? globalThis.location.protocol
+              : undefined,
+          playerErrorMessage: playbackError?.message,
+        },
+      ),
     );
   }, [
     activateVlcCandidate,
@@ -1013,6 +1180,7 @@ export default function IPTVScreen({
     active,
     isCasting,
     isUsingVlc,
+    playbackError?.message,
     player,
     selectedChannel?.fallbackUrls,
     selectedChannel?.id,
@@ -1188,6 +1356,15 @@ export default function IPTVScreen({
     guideSnapshot: GuideSource[],
     showLoading: boolean,
   ) => {
+    if (isOfflineRef.current) {
+      pendingOnlineRefreshRef.current = true;
+      if (showLoading) {
+        setNotice(
+          "You are offline. Showing saved playlists and guides; refresh will run when you reconnect.",
+        );
+      }
+      return;
+    }
     const refreshGeneration = ++refreshGenerationRef.current;
     if (showLoading) setIsLoading(true);
     const failures: string[] = [];
@@ -1273,24 +1450,26 @@ export default function IPTVScreen({
         }
       }
 
-      const currentSources = sourcesRef.current;
-      const currentGuides = guideSourcesRef.current;
-      const nextSources = currentSources.map((source) =>
-        refreshedPlaylists.get(source.id)?.source ?? source
+      const refreshedPlaylistSources = new Map(
+        Array.from(refreshedPlaylists.entries(), ([id, loaded]) => [id, loaded.source]),
       );
-      const nextGuides = currentGuides.map((source) =>
-        refreshedGuides.get(source.id)?.source ?? source
+      const refreshedGuideSources = new Map(
+        Array.from(refreshedGuides.entries(), ([id, loaded]) => [id, loaded.source]),
       );
+      let sourcesPersisted = true;
+      let guidesPersisted = true;
       try {
         const writeSources = sourceWriteQueueRef.current
           .catch(() => undefined)
           .then(async () => {
             if (refreshGeneration !== refreshGenerationRef.current) return;
-            if (
-              !nextSources.some((source, index) =>
-                source.cachedContents !== currentSources[index]?.cachedContents
-              )
-            ) return;
+            const liveSources = sourcesRef.current;
+            const { nextSources, changed } = mergeRefreshedMediaSources(
+              liveSources,
+              playlistSnapshot,
+              refreshedPlaylistSources,
+            );
+            if (!changed) return;
             const serialized = await serializePlaylistSources(nextSources);
             validateSerializedStorageSize(serialized, "Saved playlists", maxSerializedChars);
             if (refreshGeneration !== refreshGenerationRef.current) return;
@@ -1305,16 +1484,27 @@ export default function IPTVScreen({
           });
         sourceWriteQueueRef.current = writeSources.catch(() => undefined);
         await writeSources;
+      } catch (saveError) {
+        sourcesPersisted = false;
+        failures.push(
+          saveError instanceof Error
+            ? `Could not save refreshed playlist data: ${saveError.message}`
+            : "Could not save refreshed playlist data.",
+        );
+      }
 
+      try {
         const writeGuides = guideWriteQueueRef.current
           .catch(() => undefined)
           .then(async () => {
             if (refreshGeneration !== refreshGenerationRef.current) return;
-            if (
-              !nextGuides.some((source, index) =>
-                source.cachedContents !== currentGuides[index]?.cachedContents
-              )
-            ) return;
+            const liveGuides = guideSourcesRef.current;
+            const { nextSources: nextGuides, changed } = mergeRefreshedMediaSources(
+              liveGuides,
+              guideSnapshot,
+              refreshedGuideSources,
+            );
+            if (!changed) return;
             const serializedGuides = JSON.stringify(nextGuides);
             validateSerializedStorageSize(serializedGuides, "Saved programme guides", maxSerializedChars);
             if (refreshGeneration !== refreshGenerationRef.current) return;
@@ -1330,17 +1520,26 @@ export default function IPTVScreen({
         guideWriteQueueRef.current = writeGuides.catch(() => undefined);
         await writeGuides;
       } catch (saveError) {
+        guidesPersisted = false;
         failures.push(
           saveError instanceof Error
-            ? `Could not save refreshed source data: ${saveError.message}`
-            : "Could not save refreshed source data.",
+            ? `Could not save refreshed guide data: ${saveError.message}`
+            : "Could not save refreshed guide data.",
         );
       }
 
       if (refreshGeneration !== refreshGenerationRef.current) return;
+      if (
+        (sourcesPersisted && refreshedPlaylists.size > 0) ||
+        (guidesPersisted && refreshedGuides.size > 0)
+      ) {
+        updateSettings({ lastRefreshedAt: Date.now() });
+      }
       setLoadedSources((current) =>
         sourcesRef.current.flatMap((source) => {
-          const refreshed = refreshedPlaylists.get(source.id);
+          const refreshed = sourcesPersisted
+            ? refreshedPlaylists.get(source.id)
+            : undefined;
           const previous = current.find((item) => item.source.id === source.id);
           const loaded = refreshed ?? previous;
           return loaded ? [{ ...loaded, source }] : [];
@@ -1348,28 +1547,36 @@ export default function IPTVScreen({
       );
       setLoadedGuides((current) =>
         guideSourcesRef.current.flatMap((source) => {
-          const refreshed = refreshedGuides.get(source.id);
+          const refreshed = guidesPersisted
+            ? refreshedGuides.get(source.id)
+            : undefined;
           const previous = current.find((item) => item.source.id === source.id);
           const loaded = refreshed ?? previous;
           return loaded ? [{ ...loaded, source }] : [];
         })
       );
+      if (failures.length === 0) {
+        pendingOnlineRefreshRef.current = false;
+      } else if (isOfflineRef.current) {
+        pendingOnlineRefreshRef.current = true;
+      }
       setError(failures.join(" "));
     } finally {
       if (showLoading) setIsLoading(false);
     }
-  }, []);
+  }, [updateSettings]);
 
   useEffect(() => {
     let cancelled = false;
     const restore = async () => {
       try {
-        const [playlists, guides, favorites, settings, schemaVersion] = await Promise.all([
+        const [playlists, guides, favorites, settings, schemaVersion, storedReminders] = await Promise.all([
           readPersistentValue(AsyncStorage, PLAYLISTS_KEY),
           readPersistentValue(AsyncStorage, GUIDES_KEY),
           readPersistentValue(AsyncStorage, FAVORITES_KEY),
           AsyncStorage.getItem(SETTINGS_KEY),
           AsyncStorage.getItem(STORAGE_SCHEMA_KEY),
+          readPersistentValue(AsyncStorage, REMINDERS_KEY),
         ]);
         await cleanupOrphanPersistentChunks(AsyncStorage, [
           PLAYLISTS_KEY,
@@ -1441,8 +1648,27 @@ export default function IPTVScreen({
         sourcesRef.current = restoredSources;
         guideSourcesRef.current = restoredGuides;
         favoriteChannelIdsRef.current = migrated.favoriteChannelIds;
+        const lockedSourceSetOnStartup = restoredSettings.parentalPinHash
+          ? new Set(restoredSettings.lockedSourceIds ?? [])
+          : new Set<string>();
+        const lockedGroupSetOnStartup = restoredSettings.parentalPinHash
+          ? new Set(
+              (restoredSettings.lockedGroupKeys ?? []).map((group) =>
+                group.toLocaleLowerCase(),
+              ),
+            )
+          : new Set<string>();
         const restoredLoadedChannelIds = new Set(
-          cachedPlaylists.flatMap((loaded) => loaded.channels.map((channel) => channel.id)),
+          cachedPlaylists.flatMap((loaded) =>
+            loaded.channels
+              .filter(
+                (channel) =>
+                  !lockedSourceSetOnStartup.has(channel.sourceId) &&
+                  (!channel.group ||
+                    !lockedGroupSetOnStartup.has(channel.group.toLocaleLowerCase())),
+              )
+              .map((channel) => channel.id),
+          ),
         );
         const normalizedSettings: PlayerSettings = {
           ...restoredSettings,
@@ -1461,12 +1687,38 @@ export default function IPTVScreen({
         setSources(restoredSources);
         setGuideSources(restoredGuides);
         setFavoriteChannelIds(migrated.favoriteChannelIds);
+        if (storedReminders) {
+          try {
+            const parsedReminders: unknown = JSON.parse(storedReminders);
+            if (Array.isArray(parsedReminders)) {
+              const upcoming = parsedReminders
+                .filter(isProgrammeReminder)
+                .filter((item) => item.start > Date.now() - 60_000);
+              remindersRef.current = upcoming;
+              setReminders(upcoming);
+            }
+          } catch {
+            // Corrupt reminders should not block playlist restoration.
+          }
+        }
         onSettingsChange(normalizedSettings);
         setLoadedSources(cachedPlaylists);
         setLoadedGuides(cachedGuides);
         setError(cacheFailures.join(" "));
         setIsLoading(false);
-        void refreshAll(restoredSources, restoredGuides, false);
+        const intervalHours = normalizedSettings.autoRefreshIntervalHours ?? 0;
+        const shouldAutoRefresh =
+          intervalHours === 0 ||
+          (intervalHours > 0 &&
+            Date.now() - (normalizedSettings.lastRefreshedAt ?? 0) >=
+              intervalHours * 3_600_000);
+        if (shouldAutoRefresh && (restoredSources.length > 0 || restoredGuides.length > 0)) {
+          if (isOfflineRef.current) {
+            pendingOnlineRefreshRef.current = true;
+          } else {
+            void refreshAll(restoredSources, restoredGuides, false);
+          }
+        }
       } catch (restoreError) {
         if (!cancelled) {
           setError(
@@ -1483,6 +1735,14 @@ export default function IPTVScreen({
       cancelled = true;
     };
   }, [onSettingsChange, refreshAll]);
+
+  useEffect(() => {
+    if (isOffline || isLoading || !pendingOnlineRefreshRef.current) return;
+    pendingOnlineRefreshRef.current = false;
+    if (sourcesRef.current.length > 0 || guideSourcesRef.current.length > 0) {
+      void refreshAll(sourcesRef.current, guideSourcesRef.current, false);
+    }
+  }, [isLoading, isOffline, refreshAll]);
 
   const addSource = async () => {
     setError("");
@@ -1571,6 +1831,10 @@ export default function IPTVScreen({
   };
 
   const removeSource = async (source: PlaylistSource) => {
+    if (isParentalLocked && (settingsRef.current.lockedSourceIds ?? []).includes(source.id)) {
+      setError("Unlock parental PIN in Tools before removing a protected playlist.");
+      return;
+    }
     try {
       await updatePersistedSources((current) =>
         current.filter((item) => item.id !== source.id)
@@ -1589,6 +1853,11 @@ export default function IPTVScreen({
             !removedChannelIds.has(id)
           ),
         );
+        setStreamHealthByChannelId((prev) => {
+          const next = { ...prev };
+          for (const id of removedChannelIds) delete next[id];
+          return next;
+        });
       }
       if (settingsRef.current.activeSourceId === source.id) {
         selectSource("all");
@@ -1629,14 +1898,402 @@ export default function IPTVScreen({
     }
   };
 
-  const renderChannelRow = (item: Channel, index: number) => {
-    const active = settings.selectedChannelId === item.id;
+  const saveReminders = useCallback((next: ProgrammeReminder[]) => {
+    remindersRef.current = next;
+    setReminders(next);
+    const write = reminderWriteQueueRef.current
+      .catch(() => undefined)
+      .then(() =>
+        writePersistentValue(AsyncStorage, REMINDERS_KEY, JSON.stringify(next)),
+      );
+    reminderWriteQueueRef.current = write.catch(() => undefined);
+  }, []);
+
+  const toggleReminder = useCallback(
+    (programme: Programme, channel: Channel) => {
+      const existing = remindersRef.current.some(
+        (item) => item.programmeId === programme.id,
+      );
+      if (existing) {
+        saveReminders(
+          remindersRef.current.filter((item) => item.programmeId !== programme.id),
+        );
+        setNotice(`Reminder removed for "${programme.title}".`);
+        return;
+      }
+      const next: ProgrammeReminder = {
+        id: createId(),
+        programmeId: programme.id,
+        channelId: channel.id,
+        channelName: channel.name,
+        title: programme.title,
+        start: programme.start,
+      };
+      saveReminders([...remindersRef.current, next]);
+      setNotice(`Reminder set for "${programme.title}".`);
+    },
+    [saveReminders],
+  );
+
+  useEffect(() => {
+    const now = Date.now();
+    const leadMs = (settings.reminderLeadMinutes ?? 0) * 60_000;
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    for (const reminder of reminders) {
+      const triggerAt = reminder.start - leadMs;
+      const delayMs = triggerAt - now;
+      if (delayMs > 2_147_000_000) continue;
+      const startTime = new Date(reminder.start).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+      const detail = leadMs > 0
+        ? `Starts at ${startTime} on ${reminder.channelName}`
+        : `On ${reminder.channelName}`;
+      const timer = setTimeout(() => {
+        saveReminders(
+          remindersRef.current.filter((item) => item.id !== reminder.id),
+        );
+        if (Platform.OS === "web") {
+          setNotice(
+            `Programme reminder: "${reminder.title}" (${detail}).`,
+          );
+        } else {
+          Alert.alert(
+            leadMs > 0 ? "Programme starting soon" : "Programme starting now",
+            `"${reminder.title}" — ${detail}`,
+            [
+              { text: "Dismiss", style: "cancel" },
+              {
+                text: "Tune in",
+                onPress: () => {
+                  onActivateTab?.();
+                  selectChannel(reminder.channelId);
+                },
+              },
+            ],
+          );
+        }
+      }, Math.max(0, delayMs));
+      timers.push(timer);
+    }
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+    };
+  }, [onActivateTab, reminders, saveReminders, selectChannel, settings.reminderLeadMinutes]);
+
+  const prevSleepPauseVersionRef = useRef(sleepTimerPauseVersion);
+  useEffect(() => {
+    if (sleepTimerPauseVersion === prevSleepPauseVersionRef.current) return;
+    prevSleepPauseVersionRef.current = sleepTimerPauseVersion;
+    vlcDesiredPlayingRef.current = false;
+    setVlcIsPlaying(false);
+    nativeDesiredPlayingRef.current = false;
+    systemPausedNativeRef.current = true;
+    try {
+      player.pause();
+    } catch {
+      // Sleep timer pause is best-effort.
+    }
+  }, [player, sleepTimerPauseVersion]);
+
+  useEffect(
+    () => () => {
+      streamCheckAbortRef.current?.abort();
+    },
+    [],
+  );
+
+  const pickLocalSourceFile = async () => {
+    setError("");
+    setNotice("");
+    try {
+      const result = await DocumentPicker.getDocumentAsync({
+        type: "*/*",
+        multiple: false,
+        copyToCacheDirectory: true,
+      });
+      if (result.canceled || result.assets.length === 0) return;
+      const asset = result.assets[0];
+      const lowerName = asset.name.toLocaleLowerCase();
+      if (lowerName.endsWith(".m3u") || lowerName.endsWith(".m3u8")) {
+        setSourceType("playlist");
+      } else if (lowerName.endsWith(".xml") || lowerName.endsWith(".xml.gz") || lowerName.endsWith(".gz")) {
+        setSourceType("guide");
+      }
+      const bytes = Platform.OS === "web" && asset.file
+        ? new Uint8Array(await asset.file.arrayBuffer())
+        : await new File(asset.uri).bytes();
+      const text = isGzipBytes(bytes)
+        ? decompressGzipToText(bytes)
+        : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+      if (!sourceName.trim()) {
+        setSourceName(asset.name.replace(/\.(m3u8?|xml(\.gz)?|gz)$/i, ""));
+      }
+      setSourceUrl("");
+      setSourceContents(text);
+      setNotice(`Loaded local file "${asset.name}". Review name and tap Import.`);
+    } catch (pickError) {
+      setError(
+        pickError instanceof Error
+          ? `Could not read local file: ${pickError.message}`
+          : "Could not read selected file.",
+      );
+    }
+  };
+
+  const checkDeadStreams = async () => {
+    if (isCheckingStreams) {
+      streamCheckAbortRef.current?.abort();
+      setIsCheckingStreams(false);
+      setNotice("Stream check canceled.");
+      return;
+    }
+    const targetChannels = visibleChannels.length > 0 ? visibleChannels : accessibleChannels;
+    if (targetChannels.length === 0) {
+      setNotice("No channels to check.");
+      return;
+    }
+    const controller = new AbortController();
+    streamCheckAbortRef.current = controller;
+    setIsCheckingStreams(true);
+    let okCount = 0;
+    let fallbackOkCount = 0;
+    let deadCount = 0;
+    let vlcCount = 0;
+    const nextHealth: Record<string, "ok" | "fallback-ok" | "dead" | "vlc"> = {};
+    let cursor = 0;
+
+    const probeHttpUrl = async (url: string): Promise<boolean> => {
+      const perTimeout = new AbortController();
+      const timer = setTimeout(() => perTimeout.abort(), 6_000);
+      const onParentAbort = () => perTimeout.abort();
+      controller.signal.addEventListener("abort", onParentAbort, { once: true });
+      try {
+        let res = await fetch(url, {
+          method: "HEAD",
+          signal: perTimeout.signal,
+        });
+        if (!res.ok && !(res.status >= 200 && res.status < 400)) {
+          void res.body?.cancel?.().catch(() => undefined);
+          res = await fetch(url, {
+            method: "GET",
+            headers: { Range: "bytes=0-0" },
+            signal: perTimeout.signal,
+          });
+        }
+        void res.body?.cancel?.().catch(() => undefined);
+        return res.ok || (res.status >= 200 && res.status < 400);
+      } catch {
+        return false;
+      } finally {
+        clearTimeout(timer);
+        controller.signal.removeEventListener("abort", onParentAbort);
+      }
+    };
+
+    const worker = async () => {
+      while (!controller.signal.aborted) {
+        const idx = cursor;
+        cursor += 1;
+        if (idx >= targetChannels.length) return;
+        const channel = targetChannels[idx];
+        const httpFallbacks = (channel.fallbackUrls ?? []).filter(isNativePlayerUrl);
+        if (!isNativePlayerUrl(channel.url)) {
+          if (httpFallbacks.length === 0) {
+            nextHealth[channel.id] = "vlc";
+            vlcCount += 1;
+            continue;
+          }
+          let anyFallbackOk = false;
+          for (const fallbackUrl of httpFallbacks) {
+            if (controller.signal.aborted) break;
+            if (await probeHttpUrl(fallbackUrl)) {
+              anyFallbackOk = true;
+              break;
+            }
+          }
+          if (!controller.signal.aborted) {
+            if (anyFallbackOk) {
+              nextHealth[channel.id] = "fallback-ok";
+              fallbackOkCount += 1;
+            } else {
+              nextHealth[channel.id] = "vlc";
+              vlcCount += 1;
+            }
+          }
+          continue;
+        }
+        const primaryOk = await probeHttpUrl(channel.url);
+        if (controller.signal.aborted) continue;
+        if (primaryOk) {
+          nextHealth[channel.id] = "ok";
+          okCount += 1;
+          continue;
+        }
+        let fallbackOk = false;
+        for (const fallbackUrl of httpFallbacks) {
+          if (controller.signal.aborted) break;
+          if (await probeHttpUrl(fallbackUrl)) {
+            fallbackOk = true;
+            break;
+          }
+        }
+        if (!controller.signal.aborted) {
+          if (fallbackOk) {
+            nextHealth[channel.id] = "fallback-ok";
+            fallbackOkCount += 1;
+          } else {
+            nextHealth[channel.id] = "dead";
+            deadCount += 1;
+          }
+        }
+      }
+    };
+    try {
+      await Promise.all(
+        Array.from({ length: Math.min(4, targetChannels.length) }, () => worker()),
+      );
+      if (!controller.signal.aborted) {
+        setStreamHealthByChannelId((prev) => ({ ...prev, ...nextHealth }));
+        setNotice(
+          `Checked ${targetChannels.length} streams: ${okCount} primary OK${
+            fallbackOkCount > 0 ? `, ${fallbackOkCount} backup OK` : ""
+          }, ${deadCount} unreachable${
+            vlcCount > 0 ? `, ${vlcCount} non-HTTP/VLC skipped` : ""
+          }.`,
+        );
+      }
+    } finally {
+      if (streamCheckAbortRef.current === controller) {
+        streamCheckAbortRef.current = null;
+      }
+      setIsCheckingStreams(false);
+    }
+  };
+
+  const liveProgrammesNow = useMemo<LiveProgrammeEntry[]>(
+    () => getLiveProgrammesNow(loadedGuides, accessibleChannels),
+    [accessibleChannels, loadedGuides],
+  );
+  const filteredLiveProgrammes = useMemo(() => {
+    const query = whatsOnQuery.trim().toLocaleLowerCase();
+    if (!query) return liveProgrammesNow;
+    return liveProgrammesNow.filter(
+      ({ channel, programme }) =>
+        programme.title.toLocaleLowerCase().includes(query) ||
+        channel.name.toLocaleLowerCase().includes(query) ||
+        (channel.group?.toLocaleLowerCase().includes(query) ?? false) ||
+        (programme.description?.toLocaleLowerCase().includes(query) ?? false),
+    );
+  }, [liveProgrammesNow, whatsOnQuery]);
+
+  const surfChannels = visibleChannels.length > 0 ? visibleChannels : accessibleChannels;
+  const surfChannelsRef = useRef<Channel[]>([]);
+  const selectedChannelRef = useRef<Channel | null>(null);
+  useEffect(() => {
+    surfChannelsRef.current = surfChannels;
+    selectedChannelRef.current = selectedChannel;
+  }, [selectedChannel, surfChannels]);
+
+  const previousRecentChannel = recentChannels.find(
+    (channel) => channel.id !== selectedChannel?.id,
+  ) ?? null;
+
+  const stepChannel = useCallback((delta: 1 | -1) => {
+    const channels = surfChannelsRef.current;
+    if (channels.length === 0) return;
+    const current = selectedChannelRef.current;
+    if (!current) {
+      selectChannel(channels[0].id);
+      return;
+    }
+    const currentIndex = channels.findIndex(
+      (channel) => channel.id === current.id,
+    );
+    const baseIndex = currentIndex >= 0 ? currentIndex : 0;
+    const nextIndex = (baseIndex + delta + channels.length) % channels.length;
+    selectChannel(channels[nextIndex].id);
+  }, [selectChannel]);
+
+  useEffect(() => {
+    if (Platform.OS !== "web" || !active) return;
+    if (sourceModalOpen || filterPicker !== null || utilityModal !== null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target as { tagName?: string; isContentEditable?: boolean } | null;
+      const tag = target?.tagName?.toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) {
+        return;
+      }
+      if (event.key === "PageUp") {
+        event.preventDefault();
+        stepChannel(-1);
+        return;
+      }
+      if (event.key === "PageDown") {
+        event.preventDefault();
+        stepChannel(1);
+        return;
+      }
+      if (event.key === "e" || event.key === "E") {
+        event.preventDefault();
+        setShowEpgOverlay((open) => !open);
+        return;
+      }
+      if (/^[0-9]$/.test(event.key)) {
+        const nextBuffer = `${digitBufferRef.current}${event.key}`.slice(0, 4);
+        digitBufferRef.current = nextBuffer;
+        setNotice(`CH ${nextBuffer}…`);
+        if (digitTimerRef.current) clearTimeout(digitTimerRef.current);
+        digitTimerRef.current = setTimeout(() => {
+          const parsed = Number.parseInt(digitBufferRef.current, 10);
+          digitBufferRef.current = "";
+          digitTimerRef.current = null;
+          const channels = surfChannelsRef.current;
+          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= channels.length) {
+            setNotice("");
+            selectChannel(channels[parsed - 1].id);
+          } else {
+            setNotice("");
+          }
+        }, 1_100);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (digitTimerRef.current) {
+        clearTimeout(digitTimerRef.current);
+        digitTimerRef.current = null;
+      }
+    };
+  }, [active, filterPicker, selectChannel, sourceModalOpen, stepChannel, utilityModal]);
+
+  const jumpToChannelNumber = () => {
+    const parsed = Number.parseInt(channelNumberInput.trim(), 10);
+    if (!Number.isFinite(parsed) || parsed < 1 || parsed > surfChannels.length) {
+      setError(`Enter a channel number between 1 and ${Math.max(1, surfChannels.length)}.`);
+      return;
+    }
+    setError("");
+    selectChannel(surfChannels[parsed - 1].id);
+    setChannelNumberInput("");
+  };
+
+  const renderChannelRow = (
+    item: Channel,
+    index: number,
+    isFavoriteList = false,
+  ) => {
+    const activeRow = settings.selectedChannelId === item.id;
     const isFavorite = favoriteChannelIdSet.has(item.id);
+    const health = streamHealthByChannelId[item.id];
     return (
       <View
         style={[
           styles.channelRow,
-          active && styles.channelRowActive,
+          activeRow && styles.channelRowActive,
         ]}
       >
         <Pressable
@@ -1644,8 +2301,8 @@ export default function IPTVScreen({
           accessibilityLabel={item.streamError
             ? `${item.name}, error: ${item.streamError}`
             : item.name}
-          accessibilityState={{ selected: active }}
-          onPress={() => updateSettings({ selectedChannelId: item.id })}
+          accessibilityState={{ selected: activeRow }}
+          onPress={() => selectChannel(item.id)}
           style={({ pressed }) => [
             styles.channelRowMain,
             pressed && styles.pressed,
@@ -1663,26 +2320,66 @@ export default function IPTVScreen({
             <Text
               style={[
                 styles.channelMeta,
-                item.streamError && styles.channelErrorMeta,
+                (item.streamError || health === "dead") && styles.channelErrorMeta,
               ]}
               numberOfLines={1}
             >
               {item.streamError
                 ? `Error: ${item.streamError}`
+                : health === "dead"
+                ? `Unreachable · ${item.group || "Stream"}`
+                : health === "fallback-ok"
+                ? `Backup reachable · ${item.group || "Stream"}`
                 : item.group ||
                   sources.find((source) => source.id === item.sourceId)?.name}
             </Text>
           </View>
           <Text
-            style={item.streamError
+            style={item.streamError || health === "dead"
               ? styles.channelErrorLabel
-              : active
+              : activeRow || health === "fallback-ok"
               ? styles.playingLabel
               : styles.rowPlay}
           >
-            {item.streamError ? "ERROR" : active ? "PLAYING" : "▶"}
+            {item.streamError
+              ? "ERROR"
+              : health === "dead"
+              ? "DEAD"
+              : health === "fallback-ok"
+              ? "BACKUP OK"
+              : activeRow
+              ? "PLAYING"
+              : "▶"}
           </Text>
         </Pressable>
+        {isFavoriteList && favoriteChannels.length > 1 ? (
+          <View style={styles.favoriteReorderGroup}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${item.name} up`}
+              disabled={index === 0}
+              onPress={() =>
+                saveFavoriteChannelIds(
+                  reorderIds(favoriteChannelIdsRef.current, item.id, -1),
+                )}
+              style={styles.favoriteReorderButton}
+            >
+              <Text style={styles.favoriteReorderText}>▲</Text>
+            </Pressable>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel={`Move ${item.name} down`}
+              disabled={index === favoriteChannels.length - 1}
+              onPress={() =>
+                saveFavoriteChannelIds(
+                  reorderIds(favoriteChannelIdsRef.current, item.id, 1),
+                )}
+              style={styles.favoriteReorderButton}
+            >
+              <Text style={styles.favoriteReorderText}>▼</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={isFavorite
@@ -1701,8 +2398,10 @@ export default function IPTVScreen({
     );
   };
 
-  const refreshSources = () =>
-    refreshAll(sourcesRef.current, guideSourcesRef.current, true);
+  const refreshSources = () => {
+    setStreamHealthByChannelId({});
+    return refreshAll(sourcesRef.current, guideSourcesRef.current, true);
+  };
 
   return (
     <View style={styles.app}>
@@ -1720,6 +2419,35 @@ export default function IPTVScreen({
               </Text>
             </View>
             <View style={styles.headerActions}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="What's on now live guide"
+                onPress={() => setUtilityModal("whatsOn")}
+                style={({ pressed }) => [
+                  styles.headerSecondaryButton,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.headerSecondaryButtonText}>Now on TV</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="IPTV tools, recents, and parental lock"
+                onPress={() => {
+                  setPinInput("");
+                  setPinFormError("");
+                  setUtilityModal("tools");
+                }}
+                style={({ pressed }) => [
+                  styles.headerSecondaryButton,
+                  isParentalLocked && styles.controlButtonActive,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.headerSecondaryButtonText}>
+                  {isParentalLocked ? "Tools 🔒" : "Tools"}
+                </Text>
+              </Pressable>
               <Pressable
                 accessibilityRole="button"
                 disabled={isLoading}
@@ -1760,17 +2488,20 @@ export default function IPTVScreen({
                           playbackOptions={selectedChannel.playbackOptions}
                           paused={!active || !vlcIsPlaying || isCasting}
                           retryKey={vlcRetryKey}
+                          resizeMode={settings.videoContentFit ?? "contain"}
+                          selectedAudioTrackId={vlcAudioTrackId}
                           style={styles.video}
                           onError={onVlcError}
                           onLoading={onVlcLoading}
                           onPlaying={onVlcPlaying}
+                          onAudioTracksLoaded={setVlcAudioTracks}
                         />
                       )
                       : (
                         <VideoView
                           player={player}
                           style={styles.video}
-                          contentFit="contain"
+                          contentFit={settings.videoContentFit ?? "contain"}
                           nativeControls
                           fullscreenOptions={{ enable: true }}
                           allowsPictureInPicture={Platform.OS !== "web" &&
@@ -1795,6 +2526,54 @@ export default function IPTVScreen({
                       </Text>
                     </View>
                   )}
+                {selectedChannel && showEpgOverlay ? (
+                  <View style={styles.epgOverlay}>
+                    <View style={styles.epgOverlayHeader}>
+                      <Text style={styles.epgOverlayTitle} numberOfLines={1}>
+                        {selectedChannel.name}
+                      </Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Hide guide overlay"
+                        onPress={() => setShowEpgOverlay(false)}
+                        style={styles.epgOverlayClose}
+                      >
+                        <Text style={styles.epgOverlayCloseText}>×</Text>
+                      </Pressable>
+                    </View>
+                    {programmeGuide.length > 0 ? (
+                      <>
+                        <Text style={styles.epgOverlaySub} numberOfLines={1}>
+                          NOW: {programmeGuide[0].title} (
+                          {new Date(programmeGuide[0].start).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                          –
+                          {new Date(programmeGuide[0].stop).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                          )
+                        </Text>
+                        {programmeGuide[1] ? (
+                          <Text style={styles.epgOverlaySub} numberOfLines={1}>
+                            NEXT: {programmeGuide[1].title} (
+                            {new Date(programmeGuide[1].start).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
+                            )
+                          </Text>
+                        ) : null}
+                      </>
+                    ) : (
+                      <Text style={styles.epgOverlaySub}>
+                        No EPG programme matches this channel.
+                      </Text>
+                    )}
+                  </View>
+                ) : null}
               </View>
 
               {selectedChannel && !selectedChannel.streamError
@@ -1928,6 +2707,107 @@ export default function IPTVScreen({
                           }`}
                       </Text>
                       <View style={styles.controlSpacer} />
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Previous channel"
+                        onPress={() => stepChannel(-1)}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>◀ CH</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Next channel"
+                        onPress={() => stepChannel(1)}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>CH ▶</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Toggle live EPG overlay"
+                        accessibilityState={{ selected: showEpgOverlay }}
+                        onPress={() => setShowEpgOverlay((open) => !open)}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          showEpgOverlay && styles.controlButtonActive,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>EPG</Text>
+                      </Pressable>
+                      {previousRecentChannel ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Recall previous channel ${previousRecentChannel.name}`}
+                          onPress={() => selectChannel(previousRecentChannel.id)}
+                          style={({ pressed }) => [
+                            styles.controlButton,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.controlButtonText} numberOfLines={1}>
+                            ↶ Prev
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      {onOpenSleepTimer ? (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Open sleep timer"
+                          onPress={onOpenSleepTimer}
+                          style={({ pressed }) => [
+                            styles.controlButton,
+                            sleepTimerRemainingMinutes > 0 && styles.controlButtonActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.controlButtonText}>
+                            {sleepTimerRemainingMinutes > 0
+                              ? `◷ ${sleepTimerRemainingMinutes}m`
+                              : "◷"}
+                          </Text>
+                        </Pressable>
+                      ) : null}
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={`Video aspect mode ${settings.videoContentFit ?? "contain"}`}
+                        accessibilityState={{ expanded: playerMenu === "fit" }}
+                        onPress={() =>
+                          setPlayerMenu((current) =>
+                            current === "fit" ? null : "fit"
+                          )}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>
+                          {(settings.videoContentFit ?? "contain").toUpperCase()}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Audio tracks"
+                        accessibilityState={{ expanded: playerMenu === "audio" }}
+                        disabled={isCasting}
+                        onPress={() =>
+                          setPlayerMenu((current) =>
+                            current === "audio" ? null : "audio"
+                          )}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>AUDIO</Text>
+                      </Pressable>
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel={`Playback speed ${playbackRate} times`}
@@ -2080,6 +2960,124 @@ export default function IPTVScreen({
                       )
                       : null}
 
+                    {playerMenu === "fit"
+                      ? (
+                        <View style={styles.playerMenu}>
+                          <Text style={styles.playerMenuTitle}>ASPECT RATIO</Text>
+                          <View style={styles.playerMenuOptions}>
+                            {([
+                              ["contain", "Fit (Contain)"],
+                              ["cover", "Zoom (Cover)"],
+                              ["fill", "Stretch (Fill)"],
+                            ] as [VideoContentFitMode, string][]).map(([mode, label]) => {
+                              const selected = (settings.videoContentFit ?? "contain") === mode;
+                              return (
+                                <Pressable
+                                  key={mode}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected }}
+                                  onPress={() => {
+                                    updateSettings({ videoContentFit: mode });
+                                    setPlayerMenu(null);
+                                  }}
+                                  style={[
+                                    styles.playerMenuOption,
+                                    selected && styles.playerMenuOptionSelected,
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.playerMenuOptionText,
+                                      selected && styles.playerMenuOptionTextSelected,
+                                    ]}
+                                  >
+                                    {label}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+                      )
+                      : null}
+
+                    {playerMenu === "audio"
+                      ? (
+                        <View style={styles.playerMenu}>
+                          <Text style={styles.playerMenuTitle}>AUDIO TRACK</Text>
+                          {isUsingVlc
+                            ? (
+                              vlcAudioTracks.length > 0
+                                ? vlcAudioTracks.map((track) => {
+                                  const selected = vlcAudioTrackId === track.id;
+                                  return (
+                                    <Pressable
+                                      key={track.id}
+                                      accessibilityRole="button"
+                                      accessibilityState={{ selected }}
+                                      onPress={() => {
+                                        setVlcAudioTrackId(track.id);
+                                        setPlayerMenu(null);
+                                      }}
+                                      style={styles.subtitleOption}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.playerMenuOptionText,
+                                          selected && styles.playerMenuOptionTextSelected,
+                                        ]}
+                                      >
+                                        {track.name || `Audio ${track.id}`}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })
+                                : (
+                                  <Text style={styles.subtitleUnavailable}>
+                                    No alternate audio tracks reported by VLC for this stream.
+                                  </Text>
+                                )
+                            )
+                            : availableAudioTracks.length > 0
+                            ? availableAudioTracks.map((track, index) => {
+                              const selected =
+                                (audioTrack?.id !== undefined &&
+                                  audioTrack.id === track.id) ||
+                                (audioTrack?.language === track.language &&
+                                  audioTrack?.label === track.label);
+                              return (
+                                <Pressable
+                                  key={`${track.id ?? track.language}-${index}`}
+                                  accessibilityRole="button"
+                                  accessibilityState={{ selected }}
+                                  onPress={() => {
+                                    player.audioTrack = track;
+                                    setPlayerMenu(null);
+                                  }}
+                                  style={styles.subtitleOption}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.playerMenuOptionText,
+                                      selected && styles.playerMenuOptionTextSelected,
+                                    ]}
+                                  >
+                                    {track.label || track.name || track.language || `Audio ${index + 1}`}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })
+                            : (
+                              <Text style={styles.subtitleUnavailable}>
+                                {Platform.OS === "web"
+                                  ? "Audio track selection is available in native builds."
+                                  : "This stream provides a single default audio track."}
+                              </Text>
+                            )}
+                        </View>
+                      )
+                      : null}
+
                     {player.isLive || isUsingVlc
                       ? (
                         <Text style={styles.livePlaybackHint}>
@@ -2160,6 +3158,13 @@ export default function IPTVScreen({
                   {guideSources.length === 1 ? "guide" : "guides"}
                 </Text>
               </View>
+              {guideMatchResolution.ambiguous
+                ? (
+                  <Text style={styles.mutedText}>
+                    Matched by channel name across multiple guide entries. Add a matching tvg-id in your playlist for exact listings.
+                  </Text>
+                )
+                : null}
               {programmeGuide.length > 0
                 ? (
                   <View style={styles.programmeList}>
@@ -2201,6 +3206,23 @@ export default function IPTVScreen({
                               )
                               : null}
                           </View>
+                          {!current && selectedChannel ? (
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => toggleReminder(programme, selectedChannel)}
+                              style={[
+                                styles.remindButton,
+                                reminders.some((r) => r.programmeId === programme.id) &&
+                                  styles.remindButtonActive,
+                              ]}
+                            >
+                              <Text style={styles.remindButtonText}>
+                                {reminders.some((r) => r.programmeId === programme.id)
+                                  ? "✓ Reminded"
+                                  : "Remind"}
+                              </Text>
+                            </Pressable>
+                          ) : null}
                         </View>
                       );
                     })}
@@ -2239,7 +3261,7 @@ export default function IPTVScreen({
                     Mark channels with the star to keep them here.
                   </Text>
                 }
-                renderItem={({ item, index }) => renderChannelRow(item, index)}
+                renderItem={({ item, index }) => renderChannelRow(item, index, true)}
               />
 
               <View style={styles.libraryHeader}>
@@ -2253,18 +3275,42 @@ export default function IPTVScreen({
                 </Text>
               </View>
 
-              <View style={styles.searchBox}>
-                <Text style={styles.searchIcon}>⌕</Text>
-                <TextInput
-                  accessibilityLabel="Search channels"
-                  placeholder="Search channel names or categories"
-                  placeholderTextColor={colors.subtle}
-                  value={settings.search}
-                  onChangeText={(search) => updateSettings({ search })}
-                  style={styles.searchInput}
-                  autoCapitalize="none"
-                  returnKeyType="search"
-                />
+              <View style={styles.searchRow}>
+                <View style={[styles.searchBox, styles.searchBoxFlex]}>
+                  <Text style={styles.searchIcon}>⌕</Text>
+                  <TextInput
+                    accessibilityLabel="Search channels"
+                    placeholder="Search channel names or categories"
+                    placeholderTextColor={colors.subtle}
+                    value={settings.search}
+                    onChangeText={(search) => updateSettings({ search })}
+                    style={styles.searchInput}
+                    autoCapitalize="none"
+                    returnKeyType="search"
+                  />
+                </View>
+                <View style={styles.channelJumpBox}>
+                  <TextInput
+                    accessibilityLabel="Jump to channel number"
+                    placeholder="CH #"
+                    placeholderTextColor={colors.subtle}
+                    value={channelNumberInput}
+                    onChangeText={setChannelNumberInput}
+                    onSubmitEditing={jumpToChannelNumber}
+                    keyboardType="number-pad"
+                    maxLength={5}
+                    returnKeyType="go"
+                    style={styles.channelJumpInput}
+                  />
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Go to channel number"
+                    onPress={jumpToChannelNumber}
+                    style={styles.channelJumpButton}
+                  >
+                    <Text style={styles.channelJumpButtonText}>GO</Text>
+                  </Pressable>
+                </View>
               </View>
 
               <View style={styles.channelTools}>
@@ -2311,6 +3357,21 @@ export default function IPTVScreen({
                   <Text style={styles.channelToolLabel}>SORT BY</Text>
                   <Text style={styles.channelToolValue}>
                     {channelSortOrder === "asc" ? "Name A–Z" : "Name Z–A"}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Filter by group: ${groupFilter ?? "all groups"}`}
+                  accessibilityState={{ selected: groupFilter !== null }}
+                  onPress={() => setFilterPicker("group")}
+                  style={[
+                    styles.channelToolButton,
+                    groupFilter !== null && styles.channelToolButtonActive,
+                  ]}
+                >
+                  <Text style={styles.channelToolLabel}>GROUP</Text>
+                  <Text style={styles.channelToolValue} numberOfLines={1}>
+                    {groupFilter ?? "All groups"}
                   </Text>
                 </Pressable>
                 <Pressable
@@ -2407,13 +3468,16 @@ export default function IPTVScreen({
               >
                 <View style={styles.sourceDot} />
                 <Text style={styles.sourceName}>All channels</Text>
-                <Text style={styles.sourceCount}>{allChannels.length}</Text>
+                <Text style={styles.sourceCount}>{accessibleChannels.length}</Text>
               </Pressable>
 
               {sources.map((source) => {
                 const loaded = loadedSources.find((item) =>
                   item.source.id === source.id
                 );
+                const isSourceLocked =
+                  isParentalLocked &&
+                  (settings.lockedSourceIds ?? []).includes(source.id);
                 return (
                   <View
                     key={source.id}
@@ -2434,9 +3498,9 @@ export default function IPTVScreen({
                         {source.name}
                       </Text>
                       <Text style={styles.sourceCount}>
-                        {loaded?.channels.length ?? "—"}
+                        {isSourceLocked ? "🔒" : (loaded?.channels.length ?? "—")}
                       </Text>
-                      {source.cachedAt && !source.contents
+                      {source.cachedAt && !source.contents && !isSourceLocked
                         ? (
                           <Text style={styles.sourceHint}>
                             {`Cached ${new Date(source.cachedAt).toLocaleString()}`}
@@ -2657,6 +3721,19 @@ export default function IPTVScreen({
                 keyboardType="url"
               />
 
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => void pickLocalSourceFile()}
+                style={({ pressed }) => [
+                  styles.localFileButton,
+                  pressed && styles.pressed,
+                ]}
+              >
+                <Text style={styles.localFileButtonText}>
+                  Choose local file (.m3u, .m3u8, .xml, .xml.gz)
+                </Text>
+              </Pressable>
+
               <View style={styles.orDivider}>
                 <View style={styles.dividerLine} />
                 <Text style={styles.orText}>OR PASTE CONTENT</Text>
@@ -2736,6 +3813,8 @@ export default function IPTVScreen({
                     <Text style={styles.modalTitle}>
                       {filterPicker === "playlist"
                         ? "Choose a playlist"
+                        : filterPicker === "group"
+                        ? "Choose a group"
                         : filterPicker === "country"
                         ? "Choose a country"
                         : "Choose a language"}
@@ -2778,6 +3857,9 @@ export default function IPTVScreen({
                       {sources.map((source) => {
                         const selected =
                           settings.activeSourceId === source.id;
+                        const isSourceLocked =
+                          isParentalLocked &&
+                          (settings.lockedSourceIds ?? []).includes(source.id);
                         const channelCount =
                           loadedSources.find((loaded) =>
                             loaded.source.id === source.id
@@ -2806,7 +3888,7 @@ export default function IPTVScreen({
                             </Text>
                             <View style={styles.filterOptionMeta}>
                               <Text style={styles.filterOptionCount}>
-                                {channelCount}
+                                {isSourceLocked ? "🔒" : channelCount}
                               </Text>
                               {selected
                                 ? (
@@ -2833,12 +3915,16 @@ export default function IPTVScreen({
                         <Pressable
                           accessibilityRole="button"
                           accessibilityState={{
-                            selected: filterPicker === "country"
+                            selected: filterPicker === "group"
+                              ? groupFilter === null
+                              : filterPicker === "country"
                               ? countryFilter === null
                               : languageFilter === null,
                           }}
                           onPress={() => {
-                            if (filterPicker === "country") {
+                            if (filterPicker === "group") {
+                              setGroupFilter(null);
+                            } else if (filterPicker === "country") {
                               setCountryFilter(null);
                             } else {
                               setLanguageFilter(null);
@@ -2848,20 +3934,28 @@ export default function IPTVScreen({
                           style={styles.filterOptionRow}
                         >
                           <Text style={styles.filterOptionText}>
-                            {filterPicker === "country"
+                            {filterPicker === "group"
+                              ? "All groups"
+                              : filterPicker === "country"
                               ? "All countries"
                               : "All languages"}
                           </Text>
-                          {(filterPicker === "country"
+                          {(filterPicker === "group"
+                            ? groupFilter === null
+                            : filterPicker === "country"
                             ? countryFilter === null
                             : languageFilter === null)
                             ? <Text style={styles.filterOptionCheck}>✓</Text>
                             : null}
                         </Pressable>
-                        {(filterPicker === "country"
+                        {(filterPicker === "group"
+                          ? groupOptions
+                          : filterPicker === "country"
                           ? countryOptions
                           : languageOptions).map((option) => {
-                          const selected = filterPicker === "country"
+                          const selected = filterPicker === "group"
+                            ? groupFilter === option
+                            : filterPicker === "country"
                             ? countryFilter === option
                             : languageFilter === option;
                           return (
@@ -2870,7 +3964,9 @@ export default function IPTVScreen({
                               accessibilityRole="button"
                               accessibilityState={{ selected }}
                               onPress={() => {
-                                if (filterPicker === "country") {
+                                if (filterPicker === "group") {
+                                  setGroupFilter(option);
+                                } else if (filterPicker === "country") {
                                   setCountryFilter(option);
                                 } else {
                                   setLanguageFilter(option);
@@ -2897,13 +3993,17 @@ export default function IPTVScreen({
                             </Pressable>
                           );
                         })}
-                        {(filterPicker === "country"
+                        {(filterPicker === "group"
+                          ? groupOptions
+                          : filterPicker === "country"
                           ? countryOptions
                           : languageOptions).length === 0
                           ? (
                             <Text style={styles.filterOptionsEmpty}>
                               No{" "}
-                              {filterPicker === "country"
+                              {filterPicker === "group"
+                                ? "group"
+                                : filterPicker === "country"
                                 ? "country"
                                 : "language"}{" "}
                               metadata is available for these channels.
@@ -2912,6 +4012,468 @@ export default function IPTVScreen({
                           : null}
                       </>
                     )}
+                </ScrollView>
+              </View>
+            </View>
+          </Modal>
+        )
+        : null}
+      {utilityModal
+        ? (
+          <Modal
+            visible
+            transparent
+            animationType="fade"
+            onRequestClose={() => setUtilityModal(null)}
+          >
+            <View style={styles.filterModalBackdrop}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Close IPTV panel"
+                onPress={() => setUtilityModal(null)}
+                style={StyleSheet.absoluteFill}
+              />
+              <View style={styles.filterModalCard}>
+                <View style={styles.modalHeading}>
+                  <View>
+                    <Text style={styles.sectionEyebrow}>
+                      {utilityModal === "whatsOn" ? "LIVE EPG GUIDE" : "IPTV SETTINGS & TOOLS"}
+                    </Text>
+                    <Text style={styles.modalTitle}>
+                      {utilityModal === "whatsOn" ? "What's On Now" : "Tools & Controls"}
+                    </Text>
+                  </View>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Close"
+                    onPress={() => setUtilityModal(null)}
+                    style={styles.closeButton}
+                  >
+                    <Text style={styles.closeText}>×</Text>
+                  </Pressable>
+                </View>
+                <ScrollView
+                  style={styles.filterOptionList}
+                  keyboardShouldPersistTaps="handled"
+                >
+                  {utilityModal === "whatsOn" ? (
+                    <>
+                      <View style={[styles.searchBox, styles.whatsOnSearchBox]}>
+                        <Text style={styles.searchIcon}>⌕</Text>
+                        <TextInput
+                          accessibilityLabel="Search live programmes"
+                          placeholder="Search shows, channels, or categories"
+                          placeholderTextColor={colors.subtle}
+                          value={whatsOnQuery}
+                          onChangeText={setWhatsOnQuery}
+                          style={styles.searchInput}
+                          autoCapitalize="none"
+                          returnKeyType="search"
+                        />
+                      </View>
+                      {filteredLiveProgrammes.length > 0 ? (
+                        filteredLiveProgrammes.map(({ channel, programme }) => (
+                          <Pressable
+                            key={`${channel.id}:${programme.id}`}
+                            accessibilityRole="button"
+                            onPress={() => {
+                              selectChannel(channel.id);
+                              setUtilityModal(null);
+                            }}
+                            style={styles.filterOptionRow}
+                          >
+                            <View style={{ flex: 1, minWidth: 0, paddingRight: 10 }}>
+                              <Text style={styles.filterOptionText} numberOfLines={1}>
+                                {programme.title}
+                              </Text>
+                              <Text style={styles.channelMeta} numberOfLines={1}>
+                                {channel.name}
+                                {channel.group ? ` · ${channel.group}` : ""} · ends{" "}
+                                {new Date(programme.stop).toLocaleTimeString([], {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}
+                              </Text>
+                            </View>
+                            <Text style={styles.filterOptionCheck}>Watch ▶</Text>
+                          </Pressable>
+                        ))
+                      ) : (
+                        <Text style={styles.filterOptionsEmpty}>
+                          {guideSources.length === 0
+                            ? "Add an XMLTV guide source to browse live shows across channels."
+                            : whatsOnQuery.trim()
+                            ? "No currently airing programmes match your search."
+                            : "No programmes are currently airing in your loaded guides."}
+                        </Text>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <Text style={styles.toolSectionTitle}>RECENTLY WATCHED</Text>
+                      {recentChannels.length > 0 ? (
+                        <View style={styles.toolChipRow}>
+                          {recentChannels.map((channel) => (
+                            <Pressable
+                              key={channel.id}
+                              accessibilityRole="button"
+                              onPress={() => {
+                                selectChannel(channel.id);
+                                setUtilityModal(null);
+                              }}
+                              style={[
+                                styles.toolChip,
+                                settings.selectedChannelId === channel.id && styles.toolChipActive,
+                              ]}
+                            >
+                              <Text
+                                numberOfLines={1}
+                                style={[
+                                  styles.toolChipText,
+                                  settings.selectedChannelId === channel.id && styles.toolChipTextActive,
+                                ]}
+                              >
+                                {channel.name}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      ) : (
+                        <Text style={styles.channelMeta}>
+                          Channels you play will appear here for quick recall.
+                        </Text>
+                      )}
+
+                      <Text style={styles.toolSectionTitle}>SCHEDULED REMINDERS</Text>
+                      <View style={styles.toolChipRow}>
+                        {([
+                          [0, "At start"],
+                          [5, "5m early"],
+                          [10, "10m early"],
+                          [15, "15m early"],
+                        ] as [ReminderLeadMinutes, string][]).map(([minutes, label]) => {
+                          const selected = (settings.reminderLeadMinutes ?? 0) === minutes;
+                          return (
+                            <Pressable
+                              key={minutes}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              onPress={() => updateSettings({ reminderLeadMinutes: minutes })}
+                              style={[styles.toolChip, selected && styles.toolChipActive]}
+                            >
+                              <Text
+                                style={[
+                                  styles.toolChipText,
+                                  selected && styles.toolChipTextActive,
+                                ]}
+                              >
+                                {label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+                      {reminders.length > 0 ? (
+                        <View style={styles.toolChipRow}>
+                          {reminders.map((reminder) => (
+                            <Pressable
+                              key={reminder.id}
+                              accessibilityRole="button"
+                              onPress={() => {
+                                saveReminders(
+                                  remindersRef.current.filter(
+                                    (item) => item.id !== reminder.id,
+                                  ),
+                                );
+                                setNotice(`Canceled reminder for "${reminder.title}".`);
+                              }}
+                              style={styles.toolChip}
+                            >
+                              <Text numberOfLines={1} style={styles.toolChipText}>
+                                × {reminder.title} ({reminder.channelName}) ·{" "}
+                                {new Date(reminder.start).toLocaleTimeString([], {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+                      ) : (
+                        <Text style={styles.channelMeta}>
+                          Upcoming programme reminders you set will appear here.
+                        </Text>
+                      )}
+
+                      <Text style={styles.toolSectionTitle}>STREAM HEALTH CHECKER</Text>
+                      <Pressable
+                        accessibilityRole="button"
+                        onPress={() => void checkDeadStreams()}
+                        style={({ pressed }) => [
+                          styles.toolActionButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.toolActionButtonText}>
+                          {isCheckingStreams
+                            ? "Checking HTTP streams… (tap to stop)"
+                            : `Check streams in current view (${surfChannels.length})`}
+                        </Text>
+                      </Pressable>
+
+                      <Text style={styles.toolSectionTitle}>AUTO-REFRESH SCHEDULE</Text>
+                      <View style={styles.toolChipRow}>
+                        {([
+                          [0, "Every launch"],
+                          [6, "Every 6h"],
+                          [24, "Every 24h"],
+                          [-1, "Manual only"],
+                        ] as [AutoRefreshIntervalHours, string][]).map(([hours, label]) => {
+                          const selected = (settings.autoRefreshIntervalHours ?? 0) === hours;
+                          return (
+                            <Pressable
+                              key={hours}
+                              accessibilityRole="button"
+                              accessibilityState={{ selected }}
+                              onPress={() => updateSettings({ autoRefreshIntervalHours: hours })}
+                              style={[styles.toolChip, selected && styles.toolChipActive]}
+                            >
+                              <Text
+                                style={[
+                                  styles.toolChipText,
+                                  selected && styles.toolChipTextActive,
+                                ]}
+                              >
+                                {label}
+                              </Text>
+                            </Pressable>
+                          );
+                        })}
+                      </View>
+
+                      <Text style={styles.toolSectionTitle}>HIDDEN GROUPS (TAP TO HIDE/SHOW)</Text>
+                      {allGroupOptions.length > 0 ? (
+                        <View style={styles.toolChipRow}>
+                          {allGroupOptions.map((groupName) => {
+                            const hidden = (settings.hiddenGroups ?? []).some(
+                              (item) => item.toLocaleLowerCase() === groupName.toLocaleLowerCase(),
+                            );
+                            return (
+                              <Pressable
+                                key={groupName}
+                                accessibilityRole="checkbox"
+                                accessibilityState={{ checked: hidden }}
+                                onPress={() => {
+                                  const existing = settings.hiddenGroups ?? [];
+                                  const next = hidden
+                                    ? existing.filter(
+                                        (item) =>
+                                          item.toLocaleLowerCase() !==
+                                          groupName.toLocaleLowerCase(),
+                                      )
+                                    : [...existing, groupName];
+                                  updateSettings({ hiddenGroups: next });
+                                }}
+                                style={[styles.toolChip, hidden && styles.toolChipActive]}
+                              >
+                                <Text
+                                  style={[
+                                    styles.toolChipText,
+                                    hidden && styles.toolChipTextActive,
+                                  ]}
+                                >
+                                  {hidden ? `Hidden · ${groupName}` : groupName}
+                                </Text>
+                              </Pressable>
+                            );
+                          })}
+                        </View>
+                      ) : (
+                        <Text style={styles.channelMeta}>
+                          No playlist group categories found yet.
+                        </Text>
+                      )}
+
+                      <Text style={styles.toolSectionTitle}>PARENTAL LOCK</Text>
+                      {!settings.parentalPinHash ? (
+                        <View style={styles.pinInputRow}>
+                          <TextInput
+                            accessibilityLabel="Create parental PIN"
+                            value={pinInput}
+                            onChangeText={(value) => {
+                              setPinInput(value);
+                              setPinFormError("");
+                            }}
+                            placeholder="Enter new 4+ digit PIN"
+                            placeholderTextColor={colors.subtle}
+                            secureTextEntry
+                            keyboardType="number-pad"
+                            maxLength={12}
+                            style={[styles.textInput, styles.pinInput]}
+                          />
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              const trimmed = pinInput.trim();
+                              if (trimmed.length < 4) {
+                                setPinFormError("Enter at least 4 digits for the PIN.");
+                                return;
+                              }
+                              updateSettings({ parentalPinHash: hashParentalPin(trimmed) });
+                              setParentalUnlocked(true);
+                              setPinInput("");
+                              setPinFormError("");
+                              setNotice("Parental PIN saved and unlocked for this session.");
+                            }}
+                            style={styles.channelJumpButton}
+                          >
+                            <Text style={styles.channelJumpButtonText}>SET PIN</Text>
+                          </Pressable>
+                        </View>
+                      ) : isParentalLocked ? (
+                        <View style={styles.pinInputRow}>
+                          <TextInput
+                            accessibilityLabel="Enter parental PIN to unlock"
+                            value={pinInput}
+                            onChangeText={(value) => {
+                              setPinInput(value);
+                              setPinFormError("");
+                            }}
+                            placeholder="Enter PIN to unlock"
+                            placeholderTextColor={colors.subtle}
+                            secureTextEntry
+                            keyboardType="number-pad"
+                            maxLength={12}
+                            style={[styles.textInput, styles.pinInput]}
+                          />
+                          <Pressable
+                            accessibilityRole="button"
+                            onPress={() => {
+                              if (hashParentalPin(pinInput.trim()) === settings.parentalPinHash) {
+                                setParentalUnlocked(true);
+                                setPinInput("");
+                                setPinFormError("");
+                              } else {
+                                setPinFormError("Incorrect PIN.");
+                              }
+                            }}
+                            style={styles.channelJumpButton}
+                          >
+                            <Text style={styles.channelJumpButtonText}>UNLOCK</Text>
+                          </Pressable>
+                        </View>
+                      ) : (
+                        <>
+                          <View style={styles.toolChipRow}>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => setParentalUnlocked(false)}
+                              style={styles.toolChip}
+                            >
+                              <Text style={styles.toolChipText}>Lock session now</Text>
+                            </Pressable>
+                            <Pressable
+                              accessibilityRole="button"
+                              onPress={() => {
+                                updateSettings({
+                                  parentalPinHash: undefined,
+                                  lockedSourceIds: [],
+                                  lockedGroupKeys: [],
+                                });
+                                setParentalUnlocked(false);
+                                setPinFormError("");
+                                setNotice("Parental lock disabled.");
+                              }}
+                              style={styles.toolChip}
+                            >
+                              <Text style={styles.toolChipText}>Clear PIN</Text>
+                            </Pressable>
+                          </View>
+                          {sources.length > 0 ? (
+                            <>
+                              <Text style={styles.channelMeta}>Lock playlists:</Text>
+                              <View style={styles.toolChipRow}>
+                                {sources.map((source) => {
+                                  const locked = (settings.lockedSourceIds ?? []).includes(source.id);
+                                  return (
+                                    <Pressable
+                                      key={source.id}
+                                      accessibilityRole="checkbox"
+                                      accessibilityState={{ checked: locked }}
+                                      onPress={() => {
+                                        const existing = settings.lockedSourceIds ?? [];
+                                        updateSettings({
+                                          lockedSourceIds: locked
+                                            ? existing.filter((id) => id !== source.id)
+                                            : [...existing, source.id],
+                                        });
+                                      }}
+                                      style={[styles.toolChip, locked && styles.toolChipActive]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.toolChipText,
+                                          locked && styles.toolChipTextActive,
+                                        ]}
+                                      >
+                                        {locked ? `🔒 ${source.name}` : source.name}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            </>
+                          ) : null}
+                          {allGroupOptions.length > 0 ? (
+                            <>
+                              <Text style={styles.channelMeta}>Lock channel groups:</Text>
+                              <View style={styles.toolChipRow}>
+                                {allGroupOptions.map((groupName) => {
+                                  const locked = (settings.lockedGroupKeys ?? []).some(
+                                    (g) => g.toLocaleLowerCase() === groupName.toLocaleLowerCase(),
+                                  );
+                                  return (
+                                    <Pressable
+                                      key={groupName}
+                                      accessibilityRole="checkbox"
+                                      accessibilityState={{ checked: locked }}
+                                      onPress={() => {
+                                        const existing = settings.lockedGroupKeys ?? [];
+                                        updateSettings({
+                                          lockedGroupKeys: locked
+                                            ? existing.filter(
+                                                (g) =>
+                                                  g.toLocaleLowerCase() !==
+                                                  groupName.toLocaleLowerCase(),
+                                              )
+                                            : [...existing, groupName],
+                                        });
+                                      }}
+                                      style={[styles.toolChip, locked && styles.toolChipActive]}
+                                    >
+                                      <Text
+                                        style={[
+                                          styles.toolChipText,
+                                          locked && styles.toolChipTextActive,
+                                        ]}
+                                      >
+                                        {locked ? `🔒 ${groupName}` : groupName}
+                                      </Text>
+                                    </Pressable>
+                                  );
+                                })}
+                              </View>
+                            </>
+                          ) : null}
+                        </>
+                      )}
+                      {pinFormError ? (
+                        <Text accessibilityRole="alert" style={styles.modalError}>
+                          {pinFormError}
+                        </Text>
+                      ) : null}
+                    </>
+                  )}
                 </ScrollView>
               </View>
             </View>
@@ -2930,8 +4492,10 @@ function createStyles(colors: IPTVColors) {
     header: {
       minHeight: 76,
       flexDirection: "row",
+      flexWrap: "wrap",
       alignItems: "center",
       justifyContent: "space-between",
+      gap: 12,
       marginBottom: 24,
     },
     brandEyebrow: {
@@ -2954,7 +4518,12 @@ function createStyles(colors: IPTVColors) {
       backgroundColor: colors.accent,
     },
     addButtonText: { color: colors.bg, fontWeight: "800", fontSize: 14 },
-    headerActions: { flexDirection: "row", alignItems: "center", gap: 9 },
+    headerActions: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "center",
+      gap: 9,
+    },
     layout: { flexDirection: "row", alignItems: "flex-start", gap: 20 },
     layoutCompact: { flexDirection: "column", alignItems: "stretch" },
     mainColumn: { flex: 1, minWidth: 0 },
@@ -3701,6 +5270,218 @@ function createStyles(colors: IPTVColors) {
       lineHeight: 15,
       marginTop: 13,
       textAlign: "center",
+    },
+    headerSecondaryButton: {
+      minHeight: 44,
+      justifyContent: "center",
+      paddingHorizontal: 13,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panelRaised,
+    },
+    headerSecondaryButtonText: {
+      color: colors.ink,
+      fontWeight: "700",
+      fontSize: 12,
+    },
+    favoriteReorderGroup: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 2,
+    },
+    favoriteReorderButton: {
+      width: 28,
+      height: 44,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 7,
+    },
+    favoriteReorderText: {
+      color: colors.muted,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    remindButton: {
+      minHeight: 32,
+      paddingHorizontal: 10,
+      justifyContent: "center",
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panelRaised,
+      marginLeft: 8,
+    },
+    remindButtonActive: {
+      borderColor: colors.accentBorder,
+      backgroundColor: colors.accentDark,
+    },
+    remindButtonText: {
+      color: colors.ink,
+      fontSize: 11,
+      fontWeight: "700",
+    },
+    searchRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    searchBoxFlex: {
+      flex: 1,
+    },
+    channelJumpBox: {
+      flexDirection: "row",
+      alignItems: "center",
+      height: 46,
+      borderRadius: 11,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panel,
+      overflow: "hidden",
+    },
+    channelJumpInput: {
+      width: 58,
+      color: colors.ink,
+      fontSize: 13,
+      paddingHorizontal: 10,
+      textAlign: "center",
+    },
+    channelJumpButton: {
+      height: 44,
+      paddingHorizontal: 12,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.accent,
+      borderRadius: 9,
+    },
+    channelJumpButtonText: {
+      color: colors.bg,
+      fontSize: 11,
+      fontWeight: "800",
+    },
+    localFileButton: {
+      minHeight: 42,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 10,
+      borderWidth: 1,
+      borderColor: colors.accentBorder,
+      backgroundColor: colors.accentDark,
+      marginTop: 14,
+      paddingHorizontal: 12,
+    },
+    localFileButtonText: {
+      color: colors.ink,
+      fontSize: 12,
+      fontWeight: "700",
+    },
+    toolSectionTitle: {
+      color: colors.subtle,
+      fontSize: 9,
+      fontWeight: "800",
+      letterSpacing: 1.2,
+      marginTop: 16,
+      marginBottom: 8,
+    },
+    toolChipRow: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      gap: 7,
+      marginBottom: 4,
+    },
+    toolChip: {
+      minHeight: 34,
+      maxWidth: "100%",
+      paddingHorizontal: 10,
+      paddingVertical: 6,
+      justifyContent: "center",
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panelRaised,
+    },
+    toolChipActive: {
+      borderColor: colors.accentBorder,
+      backgroundColor: colors.accentDark,
+    },
+    toolChipText: {
+      color: colors.ink,
+      fontSize: 12,
+      fontWeight: "600",
+    },
+    toolChipTextActive: {
+      color: colors.accent,
+      fontWeight: "700",
+    },
+    toolActionButton: {
+      minHeight: 42,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 9,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panelRaised,
+      paddingHorizontal: 12,
+    },
+    toolActionButtonText: {
+      color: colors.ink,
+      fontSize: 12,
+      fontWeight: "700",
+    },
+    pinInputRow: {
+      flexDirection: "row",
+      alignItems: "center",
+      gap: 8,
+    },
+    pinInput: {
+      flex: 1,
+    },
+    whatsOnSearchBox: {
+      marginBottom: 10,
+    },
+    epgOverlay: {
+      position: "absolute",
+      left: 12,
+      right: 12,
+      bottom: 12,
+      borderRadius: 12,
+      backgroundColor: "rgba(12, 14, 12, 0.84)",
+      borderWidth: 1,
+      borderColor: colors.accentBorder,
+      paddingHorizontal: 12,
+      paddingVertical: 10,
+      gap: 3,
+    },
+    epgOverlayHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 8,
+    },
+    epgOverlayTitle: {
+      flex: 1,
+      color: "#FFFFFF",
+      fontSize: 13,
+      fontWeight: "800",
+    },
+    epgOverlaySub: {
+      color: "#E4E6DE",
+      fontSize: 11,
+      fontWeight: "600",
+    },
+    epgOverlayClose: {
+      width: 24,
+      height: 24,
+      alignItems: "center",
+      justifyContent: "center",
+      borderRadius: 12,
+      backgroundColor: "rgba(255,255,255,0.12)",
+    },
+    epgOverlayCloseText: {
+      color: "#FFFFFF",
+      fontSize: 15,
+      lineHeight: 17,
+      fontWeight: "700",
     },
   });
 }

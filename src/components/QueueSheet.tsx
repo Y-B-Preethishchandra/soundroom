@@ -64,6 +64,7 @@ export function QueueSheet({
   onMoveTrack,
   onDragStateChange,
   onRemoveTrack,
+  onSaveAsPlaylist,
 }: {
   visible: boolean;
   tracks: Track[];
@@ -80,6 +81,7 @@ export function QueueSheet({
   onMoveTrack: (trackId: string, targetIndex: number) => void;
   onDragStateChange: (trackId: string | null) => void;
   onRemoveTrack: (track: Track, index: number) => void;
+  onSaveAsPlaylist?: () => void;
 }) {
   const availableTracks = tracks.filter(
     (track) =>
@@ -133,6 +135,16 @@ export function QueueSheet({
               )}
             </View>
             <View style={styles.queueHeaderActions}>
+              {!isAddingQueueTracks && playbackQueue.length > 0 && onSaveAsPlaylist && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Save queue as playlist"
+                  onPress={onSaveAsPlaylist}
+                  style={styles.queueAddButton}
+                >
+                  <Text style={styles.queueAddButtonText}>SAVE</Text>
+                </Pressable>
+              )}
               {!isAddingQueueTracks && playbackQueue.length > 0 && (
                 <Pressable
                   accessibilityRole="button"

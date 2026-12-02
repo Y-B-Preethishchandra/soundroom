@@ -12,6 +12,7 @@ import {
   PlaybackNotificationManager,
   type AudioTagHandle,
   type BiquadFilterNode,
+  type GainNode,
   type MediaElementAudioSourceNode,
 } from 'react-native-audio-api';
 import { VolumeManager } from 'react-native-volume-manager';
@@ -80,33 +81,51 @@ import reviewHelpers from './reviewHelpers.cjs';
 import {
   type BrowseMode,
   type CollectionMode,
+  type CustomEqualizerPreset,
   type ImportAudioAsset,
   type LibraryGroup,
   type LibraryListItem,
   type Playlist,
   type SortMode,
   type Track,
+  type TrackBookmark,
 } from './src/musicTypes';
 import {
   compareMetadataValues,
+  compareSortValues,
   epochTime,
   errorMessage,
+  findActiveLrcIndex,
   formatTime,
   getTrackArtworkUri,
   groupDetails,
   groupSortValue,
+  insertTrackNextInQueue,
   isAudioAsset,
   isPickerCancelled,
   isPlaylist,
   isTrack,
-  matchM3uLibraryEntry,
+  isTrackBookmark,
+  matchM3uLibraryEntryDetailed,
   monotonicWallTime,
+  normalizeAbLoopBounds,
   normalizeImportedFileName,
   parseLocalDayTimestamp,
+  parseLrcLyrics,
+  replayGainToLinear,
+  sanitizeMetadataOverrides,
   shuffleTracks,
   trackDetails,
   trackSortValue,
 } from './src/musicUtils';
+import {
+  PLAYBACK_SESSION_VERSION,
+  computeEffectiveTrackVolume,
+  nextAvailableQueueIndex,
+  resolveErrorFallbackQueue,
+  resolveSessionRestore,
+  shouldDeferZeroStatusDuringRestore,
+} from './src/playbackState';
 import {
   DockIcon,
   type DockIconName,
@@ -149,8 +168,11 @@ import {
 } from './webAudioLibrary';
 
 const LIBRARY_KEY = 'soundroom.library.v1';
+const MUSIC_LIBRARY_SCHEMA_KEY = 'soundroom.library-schema.v1';
+const MUSIC_LIBRARY_SCHEMA_VERSION = 1;
 const PLAYLISTS_KEY = 'soundroom.playlists.v1';
 const EQUALIZER_KEY = 'soundroom.equalizer.v1';
+const CUSTOM_EQ_PRESETS_KEY = 'soundroom.eq-presets.v1';
 const THEME_KEY = 'soundroom.theme.v1';
 const PLAYBACK_SETTINGS_KEY = 'soundroom.playback-settings.v1';
 const REPEAT_MODE_KEY = 'soundroom.repeat-mode.v1';
@@ -161,7 +183,6 @@ const PLAYBACK_SPEED_KEY = 'soundroom.playback-speed.v1';
 const AUDIO_ROUTE_KEY = 'soundroom.audio-route.v1';
 const DROP_FOLDER_KEY = 'soundroom.drop-folder.v1';
 const IGNORED_DROP_SOURCES_KEY = 'soundroom.ignored-drop-sources.v1';
-const PLAYBACK_SESSION_VERSION = 1;
 const MUSIC_FOLDER = 'soundroom-audio';
 const ARTWORK_FOLDER = 'soundroom-artwork';
 const MUSIC_SCAN_BATCH_SIZE = 4;
@@ -172,6 +193,16 @@ const yieldToUi = () =>
   new Promise<void>((resolve) => {
     setTimeout(resolve, 0);
   });
+
+function effectiveTrackVolume(
+  baseVolume: number,
+  track: Track | null | undefined,
+  replayGainEnabled: boolean,
+): number {
+  const clamped = Math.max(0, Math.min(1, baseVolume));
+  if (Platform.OS !== 'web' || !replayGainEnabled) return clamped;
+  return Math.min(clamped, computeEffectiveTrackVolume(clamped, track, replayGainEnabled));
+}
 
 function extractAudioEntryAsset(entry: File): ImportAudioAsset | null {
   let mimeType: string | undefined;
@@ -429,6 +460,7 @@ function MusicPlayer() {
   const activeAudioSlotRef = useRef<'a' | 'b'>('a');
   const [incomingTrack, setIncomingTrack] = useState<Track | null>(null);
   const incomingTrackRef = useRef<Track | null>(null);
+  const incomingSlotLoadedTrackIdRef = useRef<string | null>(null);
   const interruptedPlaybackRef = useRef(false);
   const currentTrackIdRef = useRef<string | null>(null);
   const currentTrackRef = useRef<Track | null>(null);
@@ -444,6 +476,9 @@ function MusicPlayer() {
   const libraryBlurTarget = useRef<ComponentRef<typeof View> | null>(null);
   const equalizerSourceA = useRef<MediaElementAudioSourceNode | null>(null);
   const equalizerSourceB = useRef<MediaElementAudioSourceNode | null>(null);
+  const equalizerElementA = useRef<AudioTagHandle | null>(null);
+  const equalizerElementB = useRef<AudioTagHandle | null>(null);
+  const equalizerPreampGainRef = useRef<GainNode | null>(null);
   const equalizerFilters = useRef<BiquadFilterNode[]>([]);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [playlists, setPlaylists] = useState<Playlist[]>([]);
@@ -455,7 +490,9 @@ function MusicPlayer() {
   const restoredPositionRef = useRef<number | null>(null);
   const restorePlayOnLoadRef = useRef(false);
   const [playerVolume, setPlayerVolume] = useState(1);
+  const playerVolumeRef = useRef(1);
   const [playbackSpeed, setPlaybackSpeed] = useState(1);
+  const playbackSpeedRef = useRef(1);
   const [trackOptionsTrack, setTrackOptionsTrack] = useState<Track | null>(null);
   const [detailsTrack, setDetailsTrack] = useState<Track | null>(null);
   const [playlistTrack, setPlaylistTrack] = useState<Track | null>(null);
@@ -479,6 +516,8 @@ function MusicPlayer() {
   const [selectedGroup, setSelectedGroup] = useState<LibraryGroup | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [isImporting, setIsImporting] = useState(false);
+  const isImportingRef = useRef(false);
+  const importPickerActiveRef = useRef(false);
   const [importProgress, setImportProgress] = useState<{
     processed: number;
     total: number | null;
@@ -528,15 +567,29 @@ function MusicPlayer() {
   const [equalizerSettings, setEqualizerSettings] =
     useState<EqualizerSettings>(DEFAULT_EQUALIZER);
   const [equalizerLoaded, setEqualizerLoaded] = useState(false);
+  const [customEqPresets, setCustomEqPresets] = useState<CustomEqualizerPreset[]>([]);
+  const [customEqPresetsLoaded, setCustomEqPresetsLoaded] = useState(false);
   const [isShuffling, setIsShuffling] = useState(false);
   const [isRepeating, setIsRepeating] = useState(false);
   const [isRepeatAll, setIsRepeatAll] = useState(false);
   const [sleepTimerMinutes, setSleepTimerMinutes] = useState(0);
   const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
   const [sleepTimerRemainingMinutes, setSleepTimerRemainingMinutes] = useState(0);
+  const [stopAfterCurrentTrack, setStopAfterCurrentTrack] = useState(false);
+  const stopAfterCurrentTrackRef = useRef(false);
   const [isSleepTimerOpen, setIsSleepTimerOpen] = useState(false);
+  const [iptvSleepPauseVersion, setIptvSleepPauseVersion] = useState(0);
   const [gaplessPlayback, setGaplessPlayback] = useState(true);
+  const [replayGainEnabled, setReplayGainEnabled] = useState(true);
+  const replayGainEnabledRef = useRef(true);
   const [crossfadeSeconds, setCrossfadeSeconds] = useState(0);
+  const [abLoop, setAbLoop] = useState<{ a: number | null; b: number | null }>({
+    a: null,
+    b: null,
+  });
+  const abLoopRef = useRef<{ a: number | null; b: number | null }>({ a: null, b: null });
+  const lastAbLoopSeekAtRef = useRef(0);
+  const lastAppliedRouteRef = useRef<string | null>(null);
   const [playerTheme, setPlayerTheme] = useState<'lime' | 'violet' | 'sunset' | 'ocean'>('lime');
   const [audioRouteName, setAudioRouteName] = useState('System default');
   const [audioRoutePreference, setAudioRoutePreference] =
@@ -696,7 +749,18 @@ function MusicPlayer() {
 
   useEffect(() => {
     incomingTrackRef.current = incomingTrack;
+    if (!incomingTrack || incomingSlotLoadedTrackIdRef.current !== incomingTrack.id) {
+      incomingSlotLoadedTrackIdRef.current = null;
+    }
   }, [incomingTrack]);
+
+  useEffect(() => {
+    playerVolumeRef.current = playerVolume;
+  }, [playerVolume]);
+
+  useEffect(() => {
+    playbackSpeedRef.current = playbackSpeed;
+  }, [playbackSpeed]);
 
   useEffect(() => {
     currentTrackRef.current = currentTrack;
@@ -721,22 +785,14 @@ function MusicPlayer() {
     } else if (isRepeating || !currentTrack) {
       timeout = setTimeout(() => setIncomingTrack(null), 0);
     } else {
-      const currentIndex = playbackQueueRef.current.findIndex(
-        (track) => track.id === currentTrack.id,
+      const nextIndex = nextAvailableQueueIndex(
+        playbackQueueRef.current,
+        currentTrack.id,
+        1,
+        isRepeatAll,
       );
-      let nextTrack: Track | undefined;
-      if (currentIndex >= 0) {
-        const nextIndex =
-          currentIndex + 1 < playbackQueueRef.current.length
-            ? currentIndex + 1
-            : isRepeatAll
-              ? 0
-              : undefined;
-        nextTrack =
-          nextIndex !== undefined
-            ? playbackQueueRef.current[nextIndex]
-            : undefined;
-      }
+      const nextTrack =
+        nextIndex >= 0 ? playbackQueueRef.current[nextIndex] : undefined;
       timeout = setTimeout(
         () => setIncomingTrack(
           nextTrack?.unavailable !== true ? nextTrack ?? null : null,
@@ -986,6 +1042,27 @@ function MusicPlayer() {
     });
   }, [setNotice, updateLibrary]);
 
+  const cancelPendingCrossfade = useCallback(() => {
+    if (crossfadeIntervalRef.current !== null) {
+      clearInterval(crossfadeIntervalRef.current);
+      crossfadeIntervalRef.current = null;
+    }
+    crossfadeTriggeredRef.current = false;
+    crossfadeIncomingRef.current = false;
+    incomingSlotLoadedTrackIdRef.current = null;
+    incomingTrackRef.current = null;
+    try {
+      const inactiveSlot = activeAudioSlotRef.current === 'a'
+        ? audioRefB.current
+        : audioRefA.current;
+      inactiveSlot?.pause();
+      inactiveSlot?.setVolume(0);
+    } catch {
+      // Inactive slot cleanup is best-effort.
+    }
+    setIncomingTrack(null);
+  }, []);
+
   const persistImportedTracks = useCallback(
     (importedTracks: Track[]) =>
       updateLibrary((currentTracks) => {
@@ -1040,9 +1117,34 @@ function MusicPlayer() {
                     latestTrack.id,
                     makeWebObjectUrl,
                   );
+                  if (
+                    Platform.OS === 'web' &&
+                    metadata.artworkUri &&
+                    latestTrack.artworkUri?.startsWith('blob:') &&
+                    latestTrack.artworkUri !== metadata.artworkUri
+                  ) {
+                    revokeWebObjectUrl(latestTrack.artworkUri);
+                  }
+                  const overrides = latestTrack.metadataOverrides;
                   enrichedBatch.push({
                     ...latestTrack,
                     ...metadata,
+                    lyrics: metadata.lyrics ?? latestTrack.lyrics,
+                    ...(overrides
+                      ? {
+                          title: overrides.title?.trim() || metadata.title,
+                          artist: overrides.artist?.trim() || metadata.artist,
+                          album: overrides.album ?? metadata.album,
+                          albumArtist: overrides.albumArtist ?? metadata.albumArtist,
+                          composer: overrides.composer ?? metadata.composer,
+                          genre: overrides.genre ?? metadata.genre,
+                          year: overrides.year ?? latestTrack.year,
+                          bpm: overrides.bpm ?? latestTrack.bpm,
+                          trackNumber: overrides.trackNumber ?? latestTrack.trackNumber,
+                          discNumber: overrides.discNumber ?? latestTrack.discNumber,
+                          comments: overrides.comments ?? latestTrack.comments,
+                        }
+                      : {}),
                     artworkUri: metadata.artworkUri ?? latestTrack.artworkUri,
                   });
                 } catch {
@@ -1179,6 +1281,10 @@ function MusicPlayer() {
           if (typeof parsed === 'object' && parsed !== null) {
             const settings = parsed as Record<string, unknown>;
             if (typeof settings.gaplessPlayback === 'boolean') setGaplessPlayback(settings.gaplessPlayback);
+            if (typeof settings.replayGainEnabled === 'boolean') {
+              replayGainEnabledRef.current = settings.replayGainEnabled;
+              setReplayGainEnabled(settings.replayGainEnabled);
+            }
             if (typeof settings.crossfadeSeconds === 'number') {
               setCrossfadeSeconds([0, 3, 6, 9].includes(settings.crossfadeSeconds)
                 ? settings.crossfadeSeconds
@@ -1256,11 +1362,38 @@ function MusicPlayer() {
   useEffect(() => {
     void AsyncStorage.setItem(
       PLAYBACK_SETTINGS_KEY,
-      JSON.stringify({ gaplessPlayback, crossfadeSeconds }),
+      JSON.stringify({ gaplessPlayback, crossfadeSeconds, replayGainEnabled }),
     ).catch((error: unknown) => {
       setNotice(`Could not save playback preferences: ${errorMessage(error)}`);
     });
-  }, [crossfadeSeconds, gaplessPlayback]);
+  }, [crossfadeSeconds, gaplessPlayback, replayGainEnabled]);
+
+  useEffect(() => {
+    replayGainEnabledRef.current = replayGainEnabled;
+    if (Platform.OS === 'web') {
+      try {
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(playerVolume, currentTrack, replayGainEnabled),
+        );
+      } catch {
+        // Web volume sync is best-effort.
+      }
+      return;
+    }
+    if (equalizerPreampGainRef.current) {
+      equalizerPreampGainRef.current.gain.value = replayGainEnabled
+        ? replayGainToLinear(currentTrack?.replayGainDb)
+        : 1;
+    }
+  }, [currentTrack, playerVolume, replayGainEnabled]);
+
+  useEffect(() => {
+    stopAfterCurrentTrackRef.current = stopAfterCurrentTrack;
+  }, [stopAfterCurrentTrack]);
+
+  useEffect(() => {
+    abLoopRef.current = abLoop;
+  }, [abLoop]);
 
   useEffect(() => {
     void AsyncStorage.setItem(PLAYER_THEME_KEY, playerTheme).catch((error: unknown) => {
@@ -1328,8 +1461,21 @@ function MusicPlayer() {
       if (remainingMs <= 0) clearInterval(remainingTimer);
     }, 1_000);
     const timeout = setTimeout(() => {
-      audioRef.current?.pause();
+      flushPendingListeningSeconds();
+      cancelPendingCrossfade();
+      try {
+        const inactiveSlot = activeAudioSlotRef.current === 'a'
+          ? audioRefB.current
+          : audioRefA.current;
+        inactiveSlot?.pause();
+        inactiveSlot?.setVolume(0);
+        audioRef.current?.pause();
+      } catch {
+        // Sleep timer transport cleanup is best-effort.
+      }
+      playbackPlayingRef.current = false;
       setPlayback((status) => ({ ...status, playing: false }));
+      setIptvSleepPauseVersion((version) => version + 1);
       setSleepTimerEndsAt(null);
       setSleepTimerMinutes(0);
       setSleepTimerRemainingMinutes(0);
@@ -1341,7 +1487,7 @@ function MusicPlayer() {
       clearInterval(remainingTimer);
       clearTimeout(timeout);
     };
-  }, [sleepTimerEndsAt]);
+  }, [cancelPendingCrossfade, flushPendingListeningSeconds, sleepTimerEndsAt]);
 
   useEffect(() => {
     let active = true;
@@ -1389,7 +1535,7 @@ function MusicPlayer() {
         (track) => Boolean(track.lyrics || track.metadata?.Lyrics),
       );
     }
-    if (advancedFilter === 'favorites') playableTracks = playableTracks.filter((track) => (track.playCount ?? 0) >= 3);
+    if (advancedFilter === 'favorites') playableTracks = playableTracks.filter((track) => track.favorite === true);
     if (advancedFilter === 'unplayed') playableTracks = playableTracks.filter((track) => (track.playCount ?? 0) === 0);
     if (advancedFilter === 'ai') playableTracks = playableTracks.filter((track) => (track.aiTags?.length ?? 0) > 0);
     if (!query) return playableTracks;
@@ -1454,11 +1600,18 @@ function MusicPlayer() {
           sortValue: groupSortValue(group, sortMode, browseMode),
         }))
         .sort((first, second) => {
-          const comparison =
-            sortMode === 'dateAdded'
-              ? first.group.newestAddedAt - second.group.newestAddedAt
-              : compareMetadataValues(first.sortValue, second.sortValue);
-          return comparison * (sortDirection === 'ascending' ? 1 : -1);
+          if (sortMode === 'dateAdded') {
+            const comparison = first.group.newestAddedAt - second.group.newestAddedAt;
+            return (
+              (comparison * (sortDirection === 'ascending' ? 1 : -1)) ||
+              compareMetadataValues(first.group.title, second.group.title)
+            );
+          }
+          return (
+            compareSortValues(first.sortValue, second.sortValue, sortMode, sortDirection) ||
+            compareMetadataValues(first.group.title, second.group.title) *
+              (sortDirection === 'ascending' ? 1 : -1)
+          );
         })
         .map(({ group }) => group),
     [browseMode, sortDirection, sortMode, unsortedGroups],
@@ -1519,12 +1672,18 @@ function MusicPlayer() {
         sortValue: trackSortValue(track, sortMode),
       }))
       .sort((first, second) => {
-        const comparison =
-          sortMode === 'dateAdded'
-            ? first.track.addedAt - second.track.addedAt
-            : compareMetadataValues(first.sortValue, second.sortValue) ||
-              compareMetadataValues(first.track.title, second.track.title);
-        return comparison * (sortDirection === 'ascending' ? 1 : -1);
+        if (sortMode === 'dateAdded') {
+          const comparison = first.track.addedAt - second.track.addedAt;
+          return (
+            (comparison * (sortDirection === 'ascending' ? 1 : -1)) ||
+            compareMetadataValues(first.track.title, second.track.title)
+          );
+        }
+        return (
+          compareSortValues(first.sortValue, second.sortValue, sortMode, sortDirection) ||
+          compareMetadataValues(first.track.title, second.track.title) *
+            (sortDirection === 'ascending' ? 1 : -1)
+        );
       })
       .map(({ track }) => track);
   }, [browseMode, sortDirection, sortMode, tracksForList]);
@@ -1622,13 +1781,17 @@ function MusicPlayer() {
 
     async function loadLibrary() {
       try {
-        const saved = await AsyncStorage.getItem(LIBRARY_KEY);
+        const [saved, savedSchema] = await Promise.all([
+          AsyncStorage.getItem(LIBRARY_KEY),
+          AsyncStorage.getItem(MUSIC_LIBRARY_SCHEMA_KEY),
+        ]);
         const parsed: unknown = saved ? JSON.parse(saved) : [];
         if (!Array.isArray(parsed)) {
           throw new Error('Your saved music library could not be read.');
         }
 
         const validTracks = parsed.filter(isTrack);
+        const droppedTracksCount = parsed.length - validTracks.length;
         const availableTracks: { track: Track; audio: File | Blob }[] = [];
         for (let index = 0; index < validTracks.length; index += 1) {
           const track = validTracks[index];
@@ -1735,11 +1898,27 @@ function MusicPlayer() {
                 (track.unavailable === true) !== (savedTrack.unavailable === true) ||
                 track.unavailableReason !== savedTrack.unavailableReason
               );
-            }) || validTracks.length !== parsed.length;
-          if (libraryChanged) {
-            await withMusicStorageLock(() => saveLibrary(retainedTracks));
+            }) || droppedTracksCount > 0;
+          const schemaNeedsMigration =
+            Number(savedSchema ?? '') !== MUSIC_LIBRARY_SCHEMA_VERSION;
+          if (libraryChanged || schemaNeedsMigration) {
+            await withMusicStorageLock(async () => {
+              if (libraryChanged) await saveLibrary(retainedTracks);
+              if (schemaNeedsMigration) {
+                await AsyncStorage.setItem(
+                  MUSIC_LIBRARY_SCHEMA_KEY,
+                  String(MUSIC_LIBRARY_SCHEMA_VERSION),
+                );
+              }
+            });
           }
-          if (unavailableTrackCount > 0) {
+          if (droppedTracksCount > 0) {
+            setNotice(
+              `${droppedTracksCount} corrupted or unsupported saved ${
+                droppedTracksCount === 1 ? 'song record was' : 'song records were'
+              } skipped during library migration.`,
+            );
+          } else if (unavailableTrackCount > 0) {
             setNotice(
               `${unavailableTrackCount} saved ${
                 unavailableTrackCount === 1 ? 'song is' : 'songs are'
@@ -1749,11 +1928,16 @@ function MusicPlayer() {
           if (pendingMetadataItems.length > 0) {
             enqueueMetadataEnrichment(pendingMetadataItems);
           }
-          if (!active && Platform.OS === 'web') {
-            retainedTracks.forEach((track) => {
-              if (migratedTracksById.has(track.id)) revokeWebObjectUrl(track.uri);
-            });
-          }
+        } else if (Platform.OS === 'web') {
+          retainedTracks.forEach((track) => {
+            if (migratedTracksById.has(track.id)) {
+              revokeWebObjectUrl(track.uri);
+              if (track.artworkUri?.startsWith('blob:')) revokeWebObjectUrl(track.artworkUri);
+              if (track.customArtworkUri?.startsWith('blob:')) {
+                revokeWebObjectUrl(track.customArtworkUri);
+              }
+            }
+          });
         }
       } catch (error) {
         if (active) setNotice(`Could not load your music library: ${errorMessage(error)}`);
@@ -1851,32 +2035,36 @@ function MusicPlayer() {
         if (!active) return;
 
         const savedTracksById = new Map(parsedLibrary.map((track) => [track.id, track]));
-        setTracks((currentTracks) => {
-          const nextTracks = currentTracks.map((track) => {
-            const savedTrack = savedTracksById.get(track.id);
-            if (
-              !savedTrack ||
-              savedTrack.aiAnalyzedAt === undefined ||
-              (track.aiAnalyzedAt !== undefined &&
-                track.aiAnalyzedAt >= savedTrack.aiAnalyzedAt &&
-                track.aiAnalysisVersion === savedTrack.aiAnalysisVersion)
-            ) {
-              return track;
-            }
-            const refreshedTrack: Track = {
-              ...track,
-              aiTags: savedTrack.aiTags ?? [],
-              aiAnalyzedAt: savedTrack.aiAnalyzedAt,
-              aiAnalysisVersion: savedTrack.aiAnalysisVersion,
-            };
-            if (savedTrack.aiError) refreshedTrack.aiError = savedTrack.aiError;
-            else delete refreshedTrack.aiError;
-            return refreshedTrack;
-          });
+        const currentTracks = tracksRef.current;
+        let tracksChanged = false;
+        const nextTracks = currentTracks.map((track) => {
+          const savedTrack = savedTracksById.get(track.id);
+          if (
+            !savedTrack ||
+            savedTrack.aiAnalyzedAt === undefined ||
+            (track.aiAnalyzedAt !== undefined &&
+              track.aiAnalyzedAt >= savedTrack.aiAnalyzedAt &&
+              track.aiAnalysisVersion === savedTrack.aiAnalysisVersion)
+          ) {
+            return track;
+          }
+          tracksChanged = true;
+          const refreshedTrack: Track = {
+            ...track,
+            aiTags: savedTrack.aiTags ?? [],
+            aiAnalyzedAt: savedTrack.aiAnalyzedAt,
+            aiAnalysisVersion: savedTrack.aiAnalysisVersion,
+          };
+          if (savedTrack.aiError) refreshedTrack.aiError = savedTrack.aiError;
+          else delete refreshedTrack.aiError;
+          return refreshedTrack;
+        });
+        if (tracksChanged) {
           tracksRef.current = nextTracks;
           trackSourceIndexRef.current = buildTrackSourceIndex(nextTracks);
-          return nextTracks;
-        });
+          setTracks(nextTracks);
+          syncActiveTrackSnapshotsRef.current(nextTracks);
+        }
         const updatedPlaylists = [
           ...playlistsRef.current.filter((playlist) => !playlist.generatedByAi),
           ...parsedPlaylists.filter((playlist) => playlist.generatedByAi),
@@ -1931,6 +2119,64 @@ function MusicPlayer() {
   }, [changeEqualizerSettings]);
 
   useEffect(() => {
+    let active = true;
+    void AsyncStorage.getItem(CUSTOM_EQ_PRESETS_KEY)
+      .then((saved) => {
+        if (!active || !saved) return;
+        const parsed: unknown = JSON.parse(saved);
+        if (!Array.isArray(parsed)) return;
+        const validPresets = parsed.filter((item): item is CustomEqualizerPreset => {
+          if (typeof item !== 'object' || item === null) return false;
+          const candidate = item as Partial<CustomEqualizerPreset>;
+          return (
+            typeof candidate.id === 'string' &&
+            typeof candidate.name === 'string' &&
+            Array.isArray(candidate.bands) &&
+            candidate.bands.length === EQUALIZER_BANDS.length &&
+            candidate.bands.every(
+              (band) => typeof band === 'number' && Number.isFinite(band) && band >= -12 && band <= 12,
+            ) &&
+            (candidate.routeName === undefined || typeof candidate.routeName === 'string')
+          );
+        });
+        setCustomEqPresets(validPresets);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setCustomEqPresetsLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!customEqPresetsLoaded) return;
+    void AsyncStorage.setItem(CUSTOM_EQ_PRESETS_KEY, JSON.stringify(customEqPresets)).catch(
+      () => undefined,
+    );
+  }, [customEqPresets, customEqPresetsLoaded]);
+
+  useEffect(() => {
+    if (!equalizerLoaded) return;
+    const normalizedRoute = audioRouteName.trim().toLocaleLowerCase();
+    if (!normalizedRoute || normalizedRoute === 'system default') {
+      lastAppliedRouteRef.current = normalizedRoute;
+      return;
+    }
+    if (lastAppliedRouteRef.current === normalizedRoute) return;
+    lastAppliedRouteRef.current = normalizedRoute;
+    const matched = customEqPresets.find((preset) => {
+      const key = preset.routeName?.trim().toLocaleLowerCase();
+      return Boolean(key && (normalizedRoute === key || normalizedRoute.includes(key) || key.includes(normalizedRoute)));
+    });
+    if (matched) {
+      changeEqualizerSettings({ enabled: true, bands: [...matched.bands] });
+      setNotice(`Applied equalizer preset “${matched.name}” for ${audioRouteName}.`);
+    }
+  }, [audioRouteName, changeEqualizerSettings, customEqPresets, equalizerLoaded]);
+
+  useEffect(() => {
     if (!equalizerLoaded) return;
     const timeout = setTimeout(() => {
       void AsyncStorage.setItem(EQUALIZER_KEY, JSON.stringify(equalizerSettings)).catch(
@@ -1944,6 +2190,7 @@ function MusicPlayer() {
     () => () => {
       equalizerSourceA.current?.disconnect();
       equalizerSourceB.current?.disconnect();
+      equalizerPreampGainRef.current?.disconnect();
       equalizerFilters.current.forEach((filter) => filter.disconnect());
       if (audioContext) {
         void audioContext.close().catch((error: unknown) => {
@@ -2031,6 +2278,8 @@ function MusicPlayer() {
       }
     }
   }, [updateNotification]);
+  const syncActiveTrackSnapshotsRef = useRef(syncActiveTrackSnapshots);
+  syncActiveTrackSnapshotsRef.current = syncActiveTrackSnapshots;
 
   useEffect(() => {
     if (isLoading) return;
@@ -2040,71 +2289,49 @@ function MusicPlayer() {
       .then((saved) => {
         if (!saved || !active) return;
         const parsed: unknown = JSON.parse(saved);
-        if (typeof parsed !== 'object' || parsed === null) return;
-        const session = parsed as Record<string, unknown>;
-        if (!Array.isArray(session.queueTrackIds)) return;
-        if (
-          session.version !== undefined &&
-          (typeof session.version !== 'number' ||
-            session.version !== PLAYBACK_SESSION_VERSION)
-        ) return;
-        const seenQueueIds = new Set<string>();
-        const restoredQueue = session.queueTrackIds
-          .filter((id): id is string => typeof id === 'string')
-          .filter((id) => {
-            if (seenQueueIds.has(id)) return false;
-            seenQueueIds.add(id);
-            return true;
-          })
-          .map((id) => tracksRef.current.find((track) => track.id === id))
-          .filter((track): track is Track =>
-            track !== undefined && track.unavailable !== true,
-          );
-        if (restoredQueue.length > 0) setPlaybackQueueSynced(restoredQueue);
-        if (typeof session.currentTrackId === 'string') {
-          const savedTrack = tracksRef.current.find(
-            (track) => track.id === session.currentTrackId && track.unavailable !== true,
-          );
-          if (savedTrack && restoredQueue.some((track) => track.id === savedTrack.id)) {
-            const boundedPosition =
-              typeof session.position === 'number' && Number.isFinite(session.position)
-                ? reviewHelpers.boundedRestoredPosition(
-                    session.position,
-                    savedTrack.duration,
-                  )
-                : 0;
-            activeAudioSlotRef.current = 'a';
-            currentTrackIdRef.current = savedTrack.id;
-            currentTrackRef.current = savedTrack;
-            restoredPositionRef.current = boundedPosition;
-            restorePlayOnLoadRef.current = false;
-            playbackCurrentTimeRef.current = boundedPosition;
-            playbackDurationRef.current = savedTrack.duration ?? 0;
-            playbackPlayingRef.current = false;
-            lastRecordedPlayTrackRef.current = null;
-            listeningTrackRef.current = null;
-            lastListeningPositionRef.current = 0;
-            lastListeningWallTimeRef.current = 0;
-            crossfadeTriggeredRef.current = false;
-            crossfadeIncomingRef.current = false;
-            setActiveAudioSlot('a');
-            setCurrentTrack(savedTrack);
-            setPlayback((status) => ({
-              ...status,
-              currentTime: boundedPosition,
-              duration: savedTrack.duration ?? status.duration,
-              playing: false,
-            }));
-            if (restoreTimeout) clearTimeout(restoreTimeout);
-            restoreTimeout = setTimeout(() => {
-              restoredPositionRef.current = null;
-              restorePlayOnLoadRef.current = false;
-            }, 15_000);
-          }
+        const resolvedSession = resolveSessionRestore(
+          parsed,
+          tracksRef.current,
+          PLAYBACK_SESSION_VERSION,
+        );
+        if (!resolvedSession) return;
+        if (resolvedSession.queue.length > 0) {
+          setPlaybackQueueSynced(resolvedSession.queue);
         }
-        if (typeof session.shuffle === 'boolean') setIsShuffling(session.shuffle);
-        if (typeof session.repeat === 'boolean') setIsRepeating(session.repeat);
-        if (typeof session.repeatAll === 'boolean') setIsRepeatAll(session.repeatAll);
+        if (resolvedSession.currentTrack) {
+          const savedTrack = resolvedSession.currentTrack;
+          const boundedPosition = resolvedSession.position;
+          activeAudioSlotRef.current = 'a';
+          currentTrackIdRef.current = savedTrack.id;
+          currentTrackRef.current = savedTrack;
+          restoredPositionRef.current = boundedPosition;
+          restorePlayOnLoadRef.current = false;
+          playbackCurrentTimeRef.current = boundedPosition;
+          playbackDurationRef.current = savedTrack.duration ?? 0;
+          playbackPlayingRef.current = false;
+          lastRecordedPlayTrackRef.current = null;
+          listeningTrackRef.current = null;
+          lastListeningPositionRef.current = 0;
+          lastListeningWallTimeRef.current = 0;
+          crossfadeTriggeredRef.current = false;
+          crossfadeIncomingRef.current = false;
+          setActiveAudioSlot('a');
+          setCurrentTrack(savedTrack);
+          setPlayback((status) => ({
+            ...status,
+            currentTime: boundedPosition,
+            duration: savedTrack.duration ?? status.duration,
+            playing: false,
+          }));
+          if (restoreTimeout) clearTimeout(restoreTimeout);
+          restoreTimeout = setTimeout(() => {
+            restoredPositionRef.current = null;
+            restorePlayOnLoadRef.current = false;
+          }, 15_000);
+        }
+        setIsShuffling(resolvedSession.shuffle);
+        setIsRepeating(resolvedSession.repeat);
+        setIsRepeatAll(resolvedSession.repeatAll);
       })
       .catch((error: unknown) => {
         if (active) setNotice(`Could not restore playback session: ${errorMessage(error)}`);
@@ -2114,17 +2341,6 @@ function MusicPlayer() {
       if (restoreTimeout) clearTimeout(restoreTimeout);
     };
   }, [isLoading, setPlaybackQueueSynced]);
-
-  const cancelPendingCrossfade = useCallback(() => {
-    if (crossfadeIntervalRef.current !== null) {
-      clearInterval(crossfadeIntervalRef.current);
-      crossfadeIntervalRef.current = null;
-    }
-    crossfadeTriggeredRef.current = false;
-    crossfadeIncomingRef.current = false;
-    incomingTrackRef.current = null;
-    setIncomingTrack(null);
-  }, []);
 
   const clearCurrentPlayback = useCallback((hideNotification = true) => {
     cancelPendingCrossfade();
@@ -2146,6 +2362,10 @@ function MusicPlayer() {
     playbackCurrentTimeRef.current = 0;
     playbackDurationRef.current = 0;
     playbackPlayingRef.current = false;
+    abLoopRef.current = { a: null, b: null };
+    setAbLoop({ a: null, b: null });
+    stopAfterCurrentTrackRef.current = false;
+    setStopAfterCurrentTrack(false);
     setCurrentTrack(null);
     setPlayback({ currentTime: 0, duration: 0, playing: false });
     if (hideNotification) {
@@ -2186,7 +2406,13 @@ function MusicPlayer() {
       try {
         inactiveHandle?.pause();
         inactiveHandle?.setVolume(0);
-        activeHandle?.setVolume(playerVolume);
+        if (Platform.OS !== 'web' && audioContext?.state === 'suspended') {
+          void audioContext.resume().catch(() => undefined);
+        }
+        activeHandle?.setPlaybackRate(playbackSpeedRef.current);
+        activeHandle?.setVolume(
+          effectiveTrackVolume(playerVolume, track, replayGainEnabledRef.current),
+        );
         activeHandle?.seekToTime(0);
         activeHandle?.play();
         playbackCurrentTimeRef.current = 0;
@@ -2206,7 +2432,9 @@ function MusicPlayer() {
     try {
       audioRefB.current?.pause();
       audioRefB.current?.setVolume(0);
-      audioRefA.current?.setVolume(playerVolume);
+      audioRefA.current?.setVolume(
+        effectiveTrackVolume(playerVolume, track, replayGainEnabledRef.current),
+      );
     } catch {
       // Slot cleanup is best-effort.
     }
@@ -2221,6 +2449,8 @@ function MusicPlayer() {
     playbackCurrentTimeRef.current = 0;
     playbackDurationRef.current = 0;
     playbackPlayingRef.current = false;
+    abLoopRef.current = { a: null, b: null };
+    setAbLoop({ a: null, b: null });
     setPlayback({ currentTime: 0, duration: 0, playing: false });
     setCurrentTrack(track);
     setNotice('');
@@ -2254,10 +2484,18 @@ function MusicPlayer() {
   };
 
   const addTracksToQueue = (tracksToAdd: Track[], label: string) => {
+    const availableInputs = tracksToAdd.filter((track) => track.unavailable !== true);
+    if (availableInputs.length === 0) {
+      setNotice(
+        tracksToAdd.length === 1
+          ? `${label} is unavailable.`
+          : 'Selected songs are unavailable.',
+      );
+      return;
+    }
     const queue = playbackQueueRef.current;
     const queuedIds = new Set(queue.map((track) => track.id));
-    const additions = tracksToAdd.filter((track) => {
-      if (track.unavailable === true) return false;
+    const additions = availableInputs.filter((track) => {
       if (queuedIds.has(track.id)) return false;
       queuedIds.add(track.id);
       return true;
@@ -2270,6 +2508,147 @@ function MusicPlayer() {
     setNotice(
       `${additions.length} ${additions.length === 1 ? 'song' : 'songs'} added to the playback queue.`,
     );
+  };
+
+  const playTrackNext = (track: Track) => {
+    if (track.unavailable === true) {
+      setNotice('This track is unavailable.');
+      return;
+    }
+    const nextQueue = insertTrackNextInQueue(
+      playbackQueueRef.current,
+      currentTrackRef.current?.id ?? null,
+      track,
+    );
+    if (!currentTrackRef.current) {
+      playTrack(track, nextQueue);
+      return;
+    }
+    setPlaybackQueueSynced(nextQueue);
+    setNotice(`Playing “${track.title}” next.`);
+  };
+
+  const toggleTrackFavorite = (track: Track) => {
+    const nextFavorite = track.favorite !== true;
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((item) =>
+        item.id === track.id ? { ...item, favorite: nextFavorite } : item,
+      ),
+    )
+      .then((updatedTracks) => {
+        syncActiveTrackSnapshots(updatedTracks);
+        setNotice(nextFavorite ? `Added “${track.title}” to favorites.` : `Removed “${track.title}” from favorites.`);
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not update favorite: ${errorMessage(error)}`);
+      });
+  };
+
+  const addTrackBookmark = (
+    track: Track,
+    positionSeconds: number,
+    customLabel?: string,
+  ) => {
+    const clampedPos = Math.max(0, Math.round(positionSeconds * 10) / 10);
+    const label = customLabel?.trim() || formatTime(clampedPos);
+    const nextBookmark: TrackBookmark = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      position: clampedPos,
+      label,
+      createdAt: Date.now(),
+    };
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((item) => {
+        if (item.id !== track.id) return item;
+        const nextBookmarks = [...(item.bookmarks ?? []), nextBookmark].sort(
+          (first, second) => first.position - second.position,
+        );
+        return { ...item, bookmarks: nextBookmarks };
+      }),
+    )
+      .then((updatedTracks) => {
+        syncActiveTrackSnapshots(updatedTracks);
+        setNotice(`Bookmarked “${track.title}” at ${formatTime(clampedPos)}.`);
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not save bookmark: ${errorMessage(error)}`);
+      });
+  };
+
+  const deleteTrackBookmark = (track: Track, bookmarkId: string) => {
+    void updateLibrary((currentTracks) =>
+      currentTracks.map((item) => {
+        if (item.id !== track.id) return item;
+        const filtered = (item.bookmarks ?? []).filter((bm) => bm.id !== bookmarkId);
+        return { ...item, bookmarks: filtered };
+      }),
+    )
+      .then((updatedTracks) => {
+        syncActiveTrackSnapshots(updatedTracks);
+      })
+      .catch((error: unknown) => {
+        setNotice(`Could not remove bookmark: ${errorMessage(error)}`);
+      });
+  };
+
+  const saveQueueAsPlaylist = async () => {
+    const queueIds = playbackQueueRef.current.map((track) => track.id);
+    if (queueIds.length === 0) return;
+    const baseName = `Queue ${new Date().toLocaleDateString()}`;
+    let candidateName = baseName;
+    let suffix = 2;
+    while (
+      playlistsRef.current.some(
+        (playlist) =>
+          playlist.name.toLocaleLowerCase() === candidateName.toLocaleLowerCase(),
+      )
+    ) {
+      candidateName = `${baseName} (${suffix})`;
+      suffix += 1;
+    }
+    const now = Date.now();
+    const newPlaylist: Playlist = {
+      id: `${now}-${Math.random().toString(36).slice(2, 8)}`,
+      name: candidateName,
+      trackIds: queueIds,
+      createdAt: now,
+      updatedAt: now,
+    };
+    try {
+      await updatePlaylists((current) => [...current, newPlaylist]);
+      setNotice(`Saved queue as playlist “${candidateName}”.`);
+    } catch (error) {
+      setNotice(`Could not save queue as playlist: ${errorMessage(error)}`);
+    }
+  };
+
+  const saveCustomEqPreset = (name: string, routeName?: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const nextPreset: CustomEqualizerPreset = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      name: trimmed,
+      bands: [...equalizerSettings.bands],
+      ...(routeName ? { routeName } : {}),
+    };
+    setCustomEqPresets((current) => [...current, nextPreset]);
+    setNotice(`Equalizer preset “${trimmed}” saved.`);
+  };
+
+  const deleteCustomEqPreset = (id: string) => {
+    setCustomEqPresets((current) => current.filter((preset) => preset.id !== id));
+    setNotice('Custom equalizer preset deleted.');
+  };
+
+  const renameCustomEqPreset = (id: string, nextName: string) => {
+    const trimmed = nextName.trim();
+    if (!trimmed) return;
+    setCustomEqPresets((current) =>
+      current.map((preset) =>
+        preset.id === id ? { ...preset, name: trimmed } : preset,
+      ),
+    );
+    setNotice(`Equalizer preset renamed to “${trimmed}”.`);
   };
 
   const moveQueueTrack = useCallback((trackId: string, targetIndex: number) => {
@@ -2330,7 +2709,13 @@ function MusicPlayer() {
         : audioRefA.current;
       inactiveSlot?.pause();
       inactiveSlot?.setVolume(0);
-      audioRef.current?.setVolume(playerVolume);
+      audioRef.current?.setVolume(
+        effectiveTrackVolume(
+          playerVolume,
+          currentTrackRef.current,
+          replayGainEnabledRef.current,
+        ),
+      );
     } catch {
       // Queue cleanup is best-effort.
     }
@@ -2349,7 +2734,13 @@ function MusicPlayer() {
     setPlayerVolume(value);
     if (Platform.OS === 'web') {
       try {
-        audioRef.current?.setVolume(value);
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(
+            value,
+            currentTrackRef.current,
+            replayGainEnabledRef.current,
+          ),
+        );
       } catch (error) {
         setNotice(`Could not change playback volume: ${errorMessage(error)}`);
       }
@@ -2390,24 +2781,19 @@ function MusicPlayer() {
   const moveTrack = (direction: 1 | -1, recordSkip = true) => {
     const queue = playbackQueueRef.current;
     if (queue.length === 0) return;
-    const currentIndex = queue.findIndex((track) => track.id === currentTrack?.id);
-    if (currentIndex < 0) {
-      if (direction < 0) return;
-      playTrack(queue[0]);
-      return;
-    }
-    let nextIndex = currentIndex + direction;
-    if (nextIndex < 0 || nextIndex >= queue.length) {
-      if (!isRepeatAll) return;
-      nextIndex = direction > 0
-        ? 0
-        : queue.length - 1;
-    }
-    if (recordSkip && currentTrack && !isRepeating) {
+    const activeTrack = currentTrackRef.current;
+    const nextIndex = nextAvailableQueueIndex(
+      queue,
+      activeTrack?.id,
+      direction,
+      isRepeatAll,
+    );
+    if (nextIndex < 0) return;
+    if (recordSkip && activeTrack && !isRepeating) {
       const now = epochTime();
       void updateLibrary((currentTracks) =>
         currentTracks.map((track) =>
-          track.id === currentTrack.id
+          track.id === activeTrack.id
             ? { ...track, skippedCount: (track.skippedCount ?? 0) + 1, lastPlayedAt: now }
             : track,
         ),
@@ -2417,14 +2803,45 @@ function MusicPlayer() {
     }
     playTrack(queue[nextIndex]);
   };
+  const resumeActivePlayback = useCallback((activeTrack: Track | null) => {
+    if (!activeTrack) return;
+    if (restoredPositionRef.current !== null) {
+      restorePlayOnLoadRef.current = true;
+    }
+    if (Platform.OS !== 'web' && audioContext?.state === 'suspended') {
+      void audioContext.resume().catch((error: unknown) => {
+        setNotice(`Could not start audio playback: ${errorMessage(error)}`);
+      });
+    }
+    try {
+      audioRef.current?.setPlaybackRate(playbackSpeedRef.current);
+      if (crossfadeIntervalRef.current === null) {
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(
+            playerVolumeRef.current,
+            activeTrack,
+            replayGainEnabledRef.current,
+          ),
+        );
+      }
+      audioRef.current?.play();
+      playbackPlayingRef.current = true;
+      updateNotification('playing', playbackCurrentTimeRef.current, activeTrack);
+    } catch (error) {
+      setNotice(`Could not start audio playback: ${errorMessage(error)}`);
+    }
+  }, [audioContext, setNotice, updateNotification]);
+
   const togglePlayback = () => {
-    if (!currentTrack) {
-      const queue =
-        isShuffling && playbackQueue.length > 0
-          ? playbackQueue
+    const activeTrack = currentTrackRef.current;
+    if (!activeTrack) {
+      const rawQueue =
+        isShuffling && playbackQueueRef.current.length > 0
+          ? playbackQueueRef.current
           : sortedTracks.length > 0
             ? sortedTracks
-            : tracks;
+            : tracksRef.current;
+      const queue = reviewHelpers.filterAvailableTracks(rawQueue) as Track[];
       if (queue[0]) playTrack(queue[0], queue);
       return;
     }
@@ -2435,17 +2852,27 @@ function MusicPlayer() {
       setPlayback((status) => (status.playing ? { ...status, playing: false } : status));
       updateNotification('paused', playbackCurrentTimeRef.current);
     } else {
-      if (restoredPositionRef.current !== null) {
-        restorePlayOnLoadRef.current = true;
-      }
-      audioRef.current?.play();
-      updateNotification('playing', playbackCurrentTimeRef.current);
+      resumeActivePlayback(activeTrack);
     }
   };
 
   const seekTo = (position: number) => {
     try {
       flushPendingListeningSeconds();
+      if (
+        crossfadeIntervalRef.current !== null ||
+        crossfadeIncomingRef.current ||
+        crossfadeTriggeredRef.current
+      ) {
+        cancelPendingCrossfade();
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(
+            playerVolumeRef.current,
+            currentTrackRef.current,
+            replayGainEnabledRef.current,
+          ),
+        );
+      }
       playbackCurrentTimeRef.current = position;
       if (restoredPositionRef.current !== null) {
         restoredPositionRef.current = position;
@@ -2497,11 +2924,7 @@ function MusicPlayer() {
     status: { currentTime: number; duration: number; playing: boolean },
   ) => {
       if (currentTrackIdRef.current !== trackId) return;
-      if (
-        restoredPositionRef.current !== null &&
-        status.currentTime === 0 &&
-        !status.playing
-      ) {
+      if (shouldDeferZeroStatusDuringRestore(restoredPositionRef.current, status)) {
         if (
           status.duration > 0 &&
           playbackDurationRef.current !== status.duration
@@ -2535,24 +2958,60 @@ function MusicPlayer() {
         );
       }
       if (!status.playing) {
-        if (crossfadeIntervalRef.current !== null) {
-          clearInterval(crossfadeIntervalRef.current);
-          crossfadeIntervalRef.current = null;
+        if (
+          crossfadeIntervalRef.current !== null ||
+          crossfadeIncomingRef.current ||
+          crossfadeTriggeredRef.current
+        ) {
+          cancelPendingCrossfade();
+        } else {
+          try {
+            const inactiveSlot = activeAudioSlotRef.current === 'a'
+              ? audioRefB.current
+              : audioRefA.current;
+            inactiveSlot?.pause();
+            inactiveSlot?.setVolume(0);
+          } catch {
+            // Inactive slot cleanup is best-effort.
+          }
         }
-        crossfadeTriggeredRef.current = false;
-        crossfadeIncomingRef.current = false;
         try {
-          const inactiveSlot = activeAudioSlotRef.current === 'a'
-            ? audioRefB.current
-            : audioRefA.current;
-          inactiveSlot?.pause();
-          inactiveSlot?.setVolume(0);
-          audioRef.current?.setVolume(playerVolume);
+          audioRef.current?.setVolume(
+            effectiveTrackVolume(
+              playerVolumeRef.current,
+              currentTrackRef.current,
+              replayGainEnabledRef.current,
+            ),
+          );
         } catch {
           // Volume restoration is best-effort.
         }
       }
       if (status.playing && status.duration > 0) {
+        const abBounds = normalizeAbLoopBounds(
+          abLoopRef.current.a,
+          abLoopRef.current.b,
+          status.duration,
+        );
+        if (
+          abBounds &&
+          status.currentTime >= abBounds.b &&
+          monotonicWallTime() - lastAbLoopSeekAtRef.current >= 350
+        ) {
+          lastAbLoopSeekAtRef.current = monotonicWallTime();
+          try {
+            flushPendingListeningSeconds();
+            playbackCurrentTimeRef.current = abBounds.a;
+            lastListeningPositionRef.current = abBounds.a;
+            lastListeningWallTimeRef.current = monotonicWallTime();
+            audioRef.current?.seekToTime(abBounds.a);
+            setPlayback((current) => ({ ...current, currentTime: abBounds.a }));
+            updateNotification('playing', abBounds.a, currentTrackRef.current, status.duration);
+          } catch {
+            // A-B loop seek is best-effort.
+          }
+          return;
+        }
         if (listeningTrackRef.current !== trackId) {
           listeningTrackRef.current = trackId;
           lastListeningPositionRef.current = status.currentTime;
@@ -2605,28 +3064,27 @@ function MusicPlayer() {
           crossfadeSeconds > 0 &&
           !crossfadeTriggeredRef.current &&
           status.duration - status.currentTime <= crossfadeSeconds &&
-          !isRepeating
+          !isRepeating &&
+          !stopAfterCurrentTrackRef.current &&
+          !abBounds
         ) {
-          const currentIndex = playbackQueueRef.current.findIndex(
-            (item) => item.id === trackId,
+          const nextIndex = nextAvailableQueueIndex(
+            playbackQueueRef.current,
+            trackId,
+            1,
+            isRepeatAll,
           );
           const nextTrack =
-            currentIndex >= 0
-              ? playbackQueueRef.current[
-                  currentIndex + 1 < playbackQueueRef.current.length
-                    ? currentIndex + 1
-                    : isRepeatAll
-                      ? 0
-                      : -1
-                ]
-              : undefined;
-          if (
-            !nextTrack ||
-            nextTrack.unavailable === true ||
-            currentIndex < 0
-          ) {
+            nextIndex >= 0 ? playbackQueueRef.current[nextIndex] : undefined;
+          if (!nextTrack || nextTrack.unavailable === true) {
             try {
-              audioRef.current?.setVolume(playerVolume);
+              audioRef.current?.setVolume(
+                effectiveTrackVolume(
+                  playerVolumeRef.current,
+                  currentTrackRef.current,
+                  replayGainEnabledRef.current,
+                ),
+              );
             } catch {
               // Volume restoration is best-effort.
             }
@@ -2636,22 +3094,63 @@ function MusicPlayer() {
           setIncomingTrack(nextTrack);
           crossfadeTriggeredRef.current = true;
           crossfadeIncomingRef.current = true;
+          const initialIncomingSlot = activeAudioSlotRef.current === 'a' ? 'b' : 'a';
+          const initialIncomingHandle =
+            initialIncomingSlot === 'a' ? audioRefA.current : audioRefB.current;
+          if (
+            incomingSlotLoadedTrackIdRef.current === nextTrack.id &&
+            initialIncomingHandle
+          ) {
+            try {
+              if (Platform.OS !== 'web' && audioContext?.state === 'suspended') {
+                void audioContext.resume().catch(() => undefined);
+              }
+              initialIncomingHandle.setPlaybackRate(playbackSpeedRef.current);
+              initialIncomingHandle.setVolume(0);
+              initialIncomingHandle.seekToTime(0);
+              initialIncomingHandle.play();
+            } catch {
+              // Best-effort start of preloaded incoming crossfade track.
+            }
+          }
           if (crossfadeIntervalRef.current !== null) {
             clearInterval(crossfadeIntervalRef.current);
           }
           let elapsedMs = 0;
           const durationMs = crossfadeSeconds * 1000;
           crossfadeIntervalRef.current = setInterval(() => {
+            if (
+              !crossfadeIncomingRef.current ||
+              currentTrackIdRef.current !== trackId ||
+              incomingTrackRef.current?.id !== nextTrack.id
+            ) {
+              if (crossfadeIntervalRef.current !== null) {
+                clearInterval(crossfadeIntervalRef.current);
+                crossfadeIntervalRef.current = null;
+              }
+              return;
+            }
             elapsedMs += 100;
             const gains = reviewHelpers.crossfadeGains(elapsedMs, durationMs);
             const currentSlot = activeAudioSlotRef.current;
+            const liveVolume = playerVolumeRef.current;
             try {
-              audioRef.current?.setVolume(playerVolume * gains.outgoing);
+              audioRef.current?.setVolume(
+                effectiveTrackVolume(
+                  liveVolume,
+                  currentTrackRef.current,
+                  replayGainEnabledRef.current,
+                ) * gains.outgoing,
+              );
               const incomingSlotHandle = currentSlot === 'a'
                 ? audioRefB.current
                 : audioRefA.current;
               incomingSlotHandle?.setVolume(
-                playerVolume * gains.incoming,
+                effectiveTrackVolume(
+                  liveVolume,
+                  nextTrack,
+                  replayGainEnabledRef.current,
+                ) * gains.incoming,
               );
             } catch {
               // Volume fading is best-effort if the platform handle rejects it.
@@ -2666,7 +3165,13 @@ function MusicPlayer() {
                 const incomingSlotHandle = currentSlot === 'a'
                   ? audioRefB.current
                   : audioRefA.current;
-                incomingSlotHandle?.setVolume(playerVolume);
+                incomingSlotHandle?.setVolume(
+                  effectiveTrackVolume(
+                    liveVolume,
+                    nextTrack,
+                    replayGainEnabledRef.current,
+                  ),
+                );
               } catch {
                 // Volume fading is best-effort if the platform handle rejects it.
               }
@@ -2677,6 +3182,7 @@ function MusicPlayer() {
               flushPendingListeningSeconds();
               crossfadeIncomingRef.current = false;
               crossfadeTriggeredRef.current = false;
+              incomingSlotLoadedTrackIdRef.current = null;
               listeningTrackRef.current = null;
               lastListeningPositionRef.current = 0;
               lastListeningWallTimeRef.current = 0;
@@ -2688,12 +3194,20 @@ function MusicPlayer() {
               setActiveAudioSlot(incomingSlot);
               audioRef.current = incomingHandle;
               incomingTrackRef.current = null;
+              abLoopRef.current = { a: null, b: null };
+              setAbLoop({ a: null, b: null });
+              if (equalizerPreampGainRef.current) {
+                equalizerPreampGainRef.current.gain.value = replayGainEnabledRef.current
+                  ? replayGainToLinear(nextTrack.replayGainDb)
+                  : 1;
+              }
               setCurrentTrack(nextTrack);
               setIncomingTrack(null);
               playbackCurrentTimeRef.current = 0;
               playbackDurationRef.current = nextTrack.duration ?? 0;
               playbackPlayingRef.current = true;
               setPlayback({ currentTime: 0, duration: nextTrack.duration ?? 0, playing: true });
+              incomingHandle?.setPlaybackRate(playbackSpeedRef.current);
               incomingHandle?.play();
               updateNotification('playing', 0, nextTrack, nextTrack.duration ?? 0);
             }
@@ -2701,11 +3215,12 @@ function MusicPlayer() {
         }
       }
   }, [
+    audioContext,
+    cancelPendingCrossfade,
     crossfadeSeconds,
     flushPendingListeningSeconds,
     isRepeatAll,
     isRepeating,
-    playerVolume,
     setNotice,
     updateLibrary,
     updateNotification,
@@ -2723,7 +3238,11 @@ function MusicPlayer() {
       setNotice('The audio player did not initialize correctly.');
       return;
     }
+    if (!isActiveSlot) {
+      incomingSlotLoadedTrackIdRef.current = trackId;
+    }
     const restoringActiveSlot = isActiveSlot && restoredPositionRef.current !== null;
+    let shouldStartPlayback = true;
     if (restoringActiveSlot) {
       const restoredPositionValue = restoredPositionRef.current;
       if (restoredPositionValue === null) return;
@@ -2738,6 +3257,7 @@ function MusicPlayer() {
       }
       playbackCurrentTimeRef.current = restoredPosition;
       if (!shouldAutoPlay) {
+        shouldStartPlayback = false;
         playbackPlayingRef.current = false;
         setPlayback((status) => ({
           ...status,
@@ -2750,25 +3270,36 @@ function MusicPlayer() {
           // Paused restoration is best-effort if the platform handle rejects it.
         }
         updateNotification('paused', restoredPosition, currentTrackRef.current);
-        return;
+      } else {
+        setPlayback((status) => ({
+          ...status,
+          currentTime: restoredPosition,
+        }));
       }
-      setPlayback((status) => ({
-        ...status,
-        currentTime: restoredPosition,
-      }));
     }
 
     try {
       if (Platform.OS === 'web') {
         element.setPlaybackRate(playbackSpeed);
-        element.setVolume(crossfadeIncomingRef.current ? 0 : playerVolume);
-        if (isActiveSlot) {
+        const targetTrack = isActiveSlot
+          ? currentTrackRef.current
+          : incomingTrackRef.current;
+        element.setVolume(
+          crossfadeIncomingRef.current
+            ? 0
+            : effectiveTrackVolume(
+                playerVolume,
+                targetTrack,
+                replayGainEnabledRef.current,
+              ),
+        );
+        if (isActiveSlot && shouldStartPlayback) {
           element.play();
-        } else if (crossfadeIncomingRef.current) {
+          updateNotification('playing', playbackCurrentTimeRef.current, currentTrackRef.current);
+        } else if (!isActiveSlot && crossfadeIncomingRef.current) {
           element.setVolume(0);
           element.play();
         }
-        if (isActiveSlot) updateNotification('playing', playbackCurrentTimeRef.current, currentTrackRef.current);
         return;
       }
       if (!audioContext) {
@@ -2792,66 +3323,93 @@ function MusicPlayer() {
       }
 
       const slotSourceRef = slot === 'a' ? equalizerSourceA : equalizerSourceB;
+      const slotElementRef = slot === 'a' ? equalizerElementA : equalizerElementB;
       const otherSourceRef = slot === 'a' ? equalizerSourceB : equalizerSourceA;
-      let nextSource: MediaElementAudioSourceNode | null = null;
+      let newlyCreatedSource: MediaElementAudioSourceNode | null = null;
+      let nextPreamp: GainNode | null = null;
       const nextFilters: BiquadFilterNode[] = [];
       try {
-        if (!isActiveSlot) {
+        if (!slotSourceRef.current || slotElementRef.current !== element) {
           slotSourceRef.current?.disconnect();
-          nextSource = audioContext.createMediaElementSource(element);
-          if (equalizerFilters.current.length > 0) {
-            nextSource.connect(equalizerFilters.current[0]);
-          } else {
-            nextSource.connect(audioContext.destination);
-          }
-          slotSourceRef.current = nextSource;
+          newlyCreatedSource = audioContext.createMediaElementSource(element);
+          slotSourceRef.current = newlyCreatedSource;
+          slotElementRef.current = element;
         } else {
-          slotSourceRef.current?.disconnect();
-          otherSourceRef.current?.disconnect();
-          equalizerFilters.current.forEach((filter) => filter.disconnect());
-          nextSource = audioContext.createMediaElementSource(element);
-          EQUALIZER_BANDS.forEach((band, index) => {
-            const filter = audioContext.createBiquadFilter();
-            filter.type = 'peaking';
-            filter.frequency.value = band.frequency;
-            filter.Q.value = 1;
-            filter.gain.value = equalizerSettings.enabled ? equalizerSettings.bands[index] : 0;
-            nextFilters.push(filter);
-          });
+          slotSourceRef.current.disconnect();
+        }
+        const activeSource = slotSourceRef.current;
 
-          nextSource.connect(nextFilters[0]);
-          for (let index = 0; index < nextFilters.length - 1; index += 1) {
-            nextFilters[index].connect(nextFilters[index + 1]);
+        if (!isActiveSlot) {
+          if (equalizerPreampGainRef.current) {
+            activeSource.connect(equalizerPreampGainRef.current);
+          } else if (equalizerFilters.current.length > 0) {
+            activeSource.connect(equalizerFilters.current[0]);
+          } else {
+            activeSource.connect(audioContext.destination);
           }
-          nextFilters[nextFilters.length - 1].connect(audioContext.destination);
+        } else {
+          if (
+            !equalizerPreampGainRef.current ||
+            equalizerFilters.current.length !== EQUALIZER_BANDS.length
+          ) {
+            equalizerPreampGainRef.current?.disconnect();
+            equalizerFilters.current.forEach((filter) => filter.disconnect());
+            nextPreamp = audioContext.createGain();
+            EQUALIZER_BANDS.forEach((band, index) => {
+              const filter = audioContext.createBiquadFilter();
+              filter.type = 'peaking';
+              filter.frequency.value = band.frequency;
+              filter.Q.value = 1;
+              filter.gain.value = equalizerSettings.enabled ? equalizerSettings.bands[index] : 0;
+              nextFilters.push(filter);
+            });
+            nextPreamp.connect(nextFilters[0]);
+            for (let index = 0; index < nextFilters.length - 1; index += 1) {
+              nextFilters[index].connect(nextFilters[index + 1]);
+            }
+            nextFilters[nextFilters.length - 1].connect(audioContext.destination);
+            equalizerPreampGainRef.current = nextPreamp;
+            equalizerFilters.current = nextFilters;
+          } else {
+            equalizerFilters.current.forEach((filter, index) => {
+              filter.gain.value = equalizerSettings.enabled ? equalizerSettings.bands[index] : 0;
+            });
+          }
+
+          equalizerPreampGainRef.current.gain.value = replayGainEnabledRef.current
+            ? replayGainToLinear(currentTrackRef.current?.replayGainDb)
+            : 1;
+          activeSource.connect(equalizerPreampGainRef.current);
           if (otherSourceRef.current && incomingTrackRef.current) {
-            otherSourceRef.current.connect(nextFilters[0]);
+            otherSourceRef.current.disconnect();
+            otherSourceRef.current.connect(equalizerPreampGainRef.current);
           }
-          slotSourceRef.current = nextSource;
-          equalizerFilters.current = nextFilters;
         }
       } catch (error) {
-        nextSource?.disconnect();
+        newlyCreatedSource?.disconnect();
+        nextPreamp?.disconnect();
         nextFilters.forEach((filter) => filter.disconnect());
-        slotSourceRef.current?.disconnect();
-        slotSourceRef.current = null;
         if (isActiveSlot) {
           otherSourceRef.current?.disconnect();
+          equalizerPreampGainRef.current?.disconnect();
+          equalizerPreampGainRef.current = null;
           equalizerFilters.current.forEach((filter) => filter.disconnect());
           equalizerFilters.current = [];
         }
-        if (nextSource) {
+        const fallbackSource = slotSourceRef.current;
+        if (fallbackSource) {
           try {
-            nextSource.connect(audioContext.destination);
-            slotSourceRef.current = nextSource;
+            fallbackSource.disconnect();
+            fallbackSource.connect(audioContext.destination);
             setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
           } catch (fallbackError) {
+            slotSourceRef.current = null;
+            slotElementRef.current = null;
             setNotice(
               `Equalizer and direct audio fallback are unavailable: ${errorMessage(fallbackError)}`,
             );
           }
-        }
-        if (isActiveSlot && slotSourceRef.current === null) {
+        } else if (isActiveSlot) {
           setNotice(`Equalizer unavailable; playing without processing: ${errorMessage(error)}`);
         }
       }
@@ -2874,6 +3432,7 @@ function MusicPlayer() {
           }
         }
 
+        if (!shouldStartPlayback && isActiveSlot) return;
         try {
           if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
           await audioContext.resume();
@@ -2896,12 +3455,36 @@ function MusicPlayer() {
 
   const onAudioError = (trackId: string, error: Error) => {
     if (currentTrackIdRef.current !== trackId) return;
+    playbackPlayingRef.current = false;
     setPlayback((status) => ({ ...status, playing: false }));
     const unavailableTrack = tracksRef.current.find((track) => track.id === trackId);
     const classifiedReason = (
       unavailableTrack?.unavailableReason ??
       reviewHelpers.classifyAudioError(error)
-    ) as 'missing' | 'permission' | 'unsupported';
+    ) as 'missing' | 'permission' | 'unsupported' | 'network' | 'unknown';
+
+    flushPendingListeningSeconds();
+    cancelPendingCrossfade();
+    if (classifiedReason === 'network' || classifiedReason === 'unknown') {
+      try {
+        const inactiveSlot = activeAudioSlotRef.current === 'a'
+          ? audioRefB.current
+          : audioRefA.current;
+        inactiveSlot?.pause();
+        inactiveSlot?.setVolume(0);
+        audioRef.current?.pause();
+      } catch {
+        // Recoverable error transport pause is best-effort.
+      }
+      setNotice(
+        classifiedReason === 'network'
+          ? 'Playback stopped because the audio stream timed out or lost connectivity. Tap play to retry.'
+          : `Playback stopped unexpectedly (${errorMessage(error)}). Tap play to retry.`,
+      );
+      updateNotification('paused', playbackCurrentTimeRef.current, currentTrackRef.current);
+      return;
+    }
+
     void updateLibrary((currentTracks) =>
       currentTracks.map((track) =>
         track.id === trackId
@@ -2910,8 +3493,6 @@ function MusicPlayer() {
       ),
     ).catch(() => undefined);
 
-    flushPendingListeningSeconds();
-    cancelPendingCrossfade();
     try {
       audioRefA.current?.pause();
       audioRefB.current?.pause();
@@ -2921,9 +3502,11 @@ function MusicPlayer() {
       // Failed-source transport cleanup is best-effort.
     }
 
-    const failedIndex = playbackQueueRef.current.findIndex((track) => track.id === trackId);
-    const remainingQueue = playbackQueueRef.current.filter(
-      (track) => track.id !== trackId && track.unavailable !== true,
+    const { remainingQueue, nextTrack } = resolveErrorFallbackQueue(
+      playbackQueueRef.current,
+      trackId,
+      isRepeating,
+      isRepeatAll,
     );
     setPlaybackQueueSynced(remainingQueue);
     const reason =
@@ -2932,16 +3515,6 @@ function MusicPlayer() {
         : classifiedReason === 'unsupported'
           ? 'Its audio format is unsupported.'
           : 'The source file is missing or no longer accessible.';
-    let nextTrack: Track | undefined;
-    if (!isRepeating) {
-      if (isRepeatAll && remainingQueue.length > 0) {
-        nextTrack = remainingQueue[0];
-      } else if (failedIndex >= 0) {
-        nextTrack = remainingQueue[Math.min(failedIndex, remainingQueue.length - 1)];
-      } else {
-        nextTrack = remainingQueue[0];
-      }
-    }
     if (nextTrack) {
       setNotice(`Skipped unavailable track: ${reason}`);
       playTrack(nextTrack, remainingQueue);
@@ -2955,6 +3528,19 @@ function MusicPlayer() {
   const onAudioPlay = (trackId: string) => {
     if (currentTrackIdRef.current !== trackId) return;
     playbackPlayingRef.current = true;
+    if (crossfadeIntervalRef.current === null) {
+      try {
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(
+            playerVolume,
+            currentTrackRef.current,
+            replayGainEnabledRef.current,
+          ),
+        );
+      } catch {
+        // Active-slot volume restoration is best-effort.
+      }
+    }
     setPlayback((status) => ({ ...status, playing: true }));
     if (lastRecordedPlayTrackRef.current !== trackId) {
       lastRecordedPlayTrackRef.current = trackId;
@@ -3023,12 +3609,29 @@ function MusicPlayer() {
     listeningTrackRef.current = null;
     lastListeningPositionRef.current = 0;
     try {
-      audioRef.current?.setVolume(playerVolume);
+      audioRef.current?.setVolume(
+        effectiveTrackVolume(
+          playerVolume,
+          currentTrackRef.current,
+          replayGainEnabledRef.current,
+        ),
+      );
     } catch {
       // Volume restore is best-effort.
     }
     playbackPlayingRef.current = false;
     setPlayback((status) => ({ ...status, playing: false }));
+    if (stopAfterCurrentTrackRef.current) {
+      stopAfterCurrentTrackRef.current = false;
+      setStopAfterCurrentTrack(false);
+      playbackCurrentTimeRef.current = playbackDurationRef.current;
+      setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
+      setNotice('Playback stopped after the current song.');
+      void PlaybackNotificationManager.hide().catch(() => undefined);
+      return;
+    }
+    abLoopRef.current = { a: null, b: null };
+    setAbLoop({ a: null, b: null });
     const nextIncomingTrack = incomingTrackRef.current;
     if (gaplessPlayback && nextIncomingTrack && nextIncomingTrack.unavailable !== true) {
       const incomingSlot = currentSlot === 'a' ? 'b' : 'a';
@@ -3042,10 +3645,27 @@ function MusicPlayer() {
       setActiveAudioSlot(incomingSlot);
       audioRef.current = incomingHandle;
       incomingTrackRef.current = null;
+      incomingSlotLoadedTrackIdRef.current = null;
       setCurrentTrack(nextIncomingTrack);
       setIncomingTrack(null);
-      incomingHandle?.setVolume(playerVolume);
-      incomingHandle?.setPlaybackRate(playbackSpeed);
+      if (equalizerPreampGainRef.current) {
+        equalizerPreampGainRef.current.gain.value = replayGainEnabledRef.current
+          ? replayGainToLinear(nextIncomingTrack.replayGainDb)
+          : 1;
+      }
+      try {
+        incomingHandle?.seekToTime(0);
+      } catch {
+        // Rewinding the preloaded gapless slot is best-effort.
+      }
+      incomingHandle?.setVolume(
+        effectiveTrackVolume(
+          playerVolumeRef.current,
+          nextIncomingTrack,
+          replayGainEnabledRef.current,
+        ),
+      );
+      incomingHandle?.setPlaybackRate(playbackSpeedRef.current);
       incomingHandle?.play();
       playbackCurrentTimeRef.current = 0;
       playbackDurationRef.current = nextIncomingTrack.duration ?? 0;
@@ -3063,14 +3683,11 @@ function MusicPlayer() {
       );
       return;
     }
-    const currentIndex = playbackQueue.findIndex((track) => track.id === trackId);
-    if (currentIndex >= 0 && currentIndex < playbackQueue.length - 1) {
-      moveTrack(1, false);
+    const queue = playbackQueueRef.current;
+    const nextIndex = nextAvailableQueueIndex(queue, trackId, 1, isRepeatAll);
+    if (nextIndex >= 0) {
+      playTrack(queue[nextIndex]);
     } else {
-      if (isRepeatAll && playbackQueue.length > 0) {
-        playTrack(playbackQueue[0], playbackQueue);
-        return;
-      }
       playbackCurrentTimeRef.current = playbackDurationRef.current;
       playbackPlayingRef.current = false;
       setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
@@ -3082,32 +3699,28 @@ function MusicPlayer() {
 
   useEffect(() => {
     notificationActions.current = {
-      play: () => audioRef.current?.play(),
+      play: () => resumeActivePlayback(currentTrackRef.current),
       pause: () => audioRef.current?.pause(),
       next: () => moveTrack(1),
       previous: () => moveTrack(-1),
       seek: (seconds) => seekTo(seconds),
       stop: () => {
         flushPendingListeningSeconds();
-        if (crossfadeIntervalRef.current !== null) {
-          clearInterval(crossfadeIntervalRef.current);
-          crossfadeIntervalRef.current = null;
-        }
-        crossfadeTriggeredRef.current = false;
-        crossfadeIncomingRef.current = false;
+        cancelPendingCrossfade();
         try {
-          audioRefA.current?.pause();
-          audioRefB.current?.pause();
-          audioRefA.current?.setVolume(0);
-          audioRefB.current?.setVolume(0);
+          const inactiveSlot = activeAudioSlotRef.current === 'a'
+            ? audioRefB.current
+            : audioRefA.current;
+          inactiveSlot?.pause();
+          inactiveSlot?.setVolume(0);
+          audioRef.current?.pause();
         } catch {
           // Notification stop cleanup is best-effort.
         }
         listeningTrackRef.current = null;
         lastListeningPositionRef.current = 0;
         lastListeningWallTimeRef.current = 0;
-        setIncomingTrack(null);
-        audioRef.current?.pause();
+        playbackPlayingRef.current = false;
         setPlayback((status) => ({ ...status, playing: false }));
         void PlaybackNotificationManager.hide().catch(() => undefined);
       },
@@ -3348,6 +3961,14 @@ function MusicPlayer() {
                 makeWebObjectUrl,
                 cleanup.copiedFiles,
               );
+              if (
+                Platform.OS === 'web' &&
+                metadata.artworkUri &&
+                track.artworkUri?.startsWith('blob:') &&
+                track.artworkUri !== metadata.artworkUri
+              ) {
+                revokeWebObjectUrl(track.artworkUri);
+              }
               enrichedTracks.push({ ...track, ...metadata });
             } catch (error) {
               metadataReadFailures += 1;
@@ -3578,9 +4199,10 @@ function MusicPlayer() {
   };
 
   const importSongs = async () => {
-    if (isImporting) return;
+    if (isImportingRef.current || isImporting || importPickerActiveRef.current) return;
     setNotice('');
     try {
+      importPickerActiveRef.current = true;
       isPickingSystemMediaRef.current = true;
       let result: DocumentPicker.DocumentPickerResult;
       try {
@@ -3591,6 +4213,7 @@ function MusicPlayer() {
         });
       } finally {
         isPickingSystemMediaRef.current = false;
+        importPickerActiveRef.current = false;
       }
       if (result.canceled || result.assets.length === 0) return;
 
@@ -3605,7 +4228,12 @@ function MusicPlayer() {
         setNotice('No supported audio files were selected.');
         return;
       }
+      if (isImportingRef.current) {
+        setNotice('Another import is already in progress.');
+        return;
+      }
 
+      isImportingRef.current = true;
       cancelMusicImportRef.current = false;
       setIsImporting(true);
       setImportProgress({
@@ -3668,6 +4296,7 @@ function MusicPlayer() {
         } catch (error) {
           setNotice(`Could not import songs: ${errorMessage(error)}`);
         } finally {
+          isImportingRef.current = false;
           setIsImporting(false);
           setImportProgress(null);
         }
@@ -3680,16 +4309,27 @@ function MusicPlayer() {
   };
 
   const importMusicFolder = async () => {
-    if (isImporting) return;
+    if (isImportingRef.current || isImporting || importPickerActiveRef.current) return;
     setNotice('');
     try {
       if (Platform.OS === 'web') {
-        const selectedAssets = await pickWebAudioFolder();
+        importPickerActiveRef.current = true;
+        let selectedAssets: ImportAudioAsset[] | null;
+        try {
+          selectedAssets = await pickWebAudioFolder();
+        } finally {
+          importPickerActiveRef.current = false;
+        }
         if (!selectedAssets) return;
         if (selectedAssets.length === 0) {
           setNotice('No supported audio files were found in that folder.');
           return;
         }
+        if (isImportingRef.current) {
+          setNotice('Another import is already in progress.');
+          return;
+        }
+        isImportingRef.current = true;
         cancelMusicImportRef.current = false;
         setIsImporting(true);
         setImportProgress({
@@ -3744,6 +4384,7 @@ function MusicPlayer() {
           } catch (error) {
             setNotice(`Could not import folder: ${errorMessage(error)}`);
           } finally {
+            isImportingRef.current = false;
             setIsImporting(false);
             setImportProgress(null);
           }
@@ -3751,13 +4392,20 @@ function MusicPlayer() {
         return;
       }
 
+      importPickerActiveRef.current = true;
       isPickingSystemMediaRef.current = true;
       let selectedDirectory: Directory;
       try {
         selectedDirectory = await Directory.pickDirectoryAsync();
       } finally {
         isPickingSystemMediaRef.current = false;
+        importPickerActiveRef.current = false;
       }
+      if (isImportingRef.current) {
+        setNotice('Another import is already in progress.');
+        return;
+      }
+      isImportingRef.current = true;
       cancelMusicImportRef.current = false;
       setIsImporting(true);
       setImportProgress({
@@ -3861,6 +4509,7 @@ function MusicPlayer() {
         } catch (error) {
           setNotice(`Could not import folder: ${errorMessage(error)}`);
         } finally {
+          isImportingRef.current = false;
           setIsImporting(false);
           setImportProgress(null);
         }
@@ -4322,7 +4971,9 @@ function MusicPlayer() {
         }
         throw error;
       }
-      if (Platform.OS !== 'web' && track.customArtworkUri) {
+      if (Platform.OS === 'web' && track.customArtworkUri && track.customArtworkUri !== customArtworkUri) {
+        revokeWebObjectUrl(track.customArtworkUri);
+      } else if (Platform.OS !== 'web' && track.customArtworkUri) {
         try {
           const previousFile = new File(track.customArtworkUri);
           if (previousFile.exists && previousFile.uri !== customArtworkUri) previousFile.delete();
@@ -4373,24 +5024,30 @@ function MusicPlayer() {
   };
 
   const removeTrack = (track: Track) => {
-    const removeFromLibrary = () => {
+    const removeFromLibrary = (ignoreInDropFolder: boolean) => {
       void (async () => {
         let playlistCleanupWarning: string | null = null;
+        let ignoreSaveWarning: string | null = null;
         try {
-          if (track.sourceUri) {
-            const ignoredSources = [
-              ...new Set([...ignoredDropSourcesRef.current, track.sourceUri]),
-            ];
-            await AsyncStorage.setItem(
-              IGNORED_DROP_SOURCES_KEY,
-              JSON.stringify(ignoredSources),
-            );
-            ignoredDropSourcesRef.current = ignoredSources;
-            setIgnoredDropSources(ignoredSources);
-          }
-          await updateLibrary((currentTracks) =>
+          const updatedTracks = await updateLibrary((currentTracks) =>
             currentTracks.filter((item) => item.id !== track.id),
           );
+          if (ignoreInDropFolder && track.sourceUri) {
+            try {
+              const ignoredSources = [
+                ...new Set([...ignoredDropSourcesRef.current, track.sourceUri]),
+              ];
+              await AsyncStorage.setItem(
+                IGNORED_DROP_SOURCES_KEY,
+                JSON.stringify(ignoredSources),
+              );
+              ignoredDropSourcesRef.current = ignoredSources;
+              setIgnoredDropSources(ignoredSources);
+            } catch (ignoreError) {
+              ignoreSaveWarning =
+                `Song removed, but could not save folder ignore setting: ${errorMessage(ignoreError)}`;
+            }
+          }
           try {
             await updatePlaylists((currentPlaylists) => {
               const updatedPlaylists = currentPlaylists.map((playlist) => ({
@@ -4409,26 +5066,37 @@ function MusicPlayer() {
           }
           if (currentTrackRef.current?.id === track.id) {
             clearCurrentPlayback(true);
+          } else if (incomingTrackRef.current?.id === track.id) {
+            cancelPendingCrossfade();
           }
           const nextQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
           playbackQueueRef.current = nextQueue;
           setPlaybackQueue(nextQueue);
+          const retainedArtworkUris = new Set(
+            updatedTracks.flatMap(
+              (item) => [item.artworkUri, item.customArtworkUri].filter(Boolean) as string[],
+            ),
+          );
           try {
             if (Platform.OS === 'web') {
               await removeWebAudio(track.id);
               revokeWebObjectUrl(track.uri);
-              if (track.artworkUri) revokeWebObjectUrl(track.artworkUri);
-              if (track.customArtworkUri) revokeWebObjectUrl(track.customArtworkUri);
+              if (track.artworkUri && !retainedArtworkUris.has(track.artworkUri)) {
+                revokeWebObjectUrl(track.artworkUri);
+              }
+              if (track.customArtworkUri && !retainedArtworkUris.has(track.customArtworkUri)) {
+                revokeWebObjectUrl(track.customArtworkUri);
+              }
             } else {
               if (track.uri !== track.sourceUri) {
                 const file = new File(track.uri);
                 if (file.exists) file.delete();
               }
-              if (track.artworkUri) {
+              if (track.artworkUri && !retainedArtworkUris.has(track.artworkUri)) {
                 const artworkFile = new File(track.artworkUri);
                 if (artworkFile.exists) artworkFile.delete();
               }
-              if (track.customArtworkUri) {
+              if (track.customArtworkUri && !retainedArtworkUris.has(track.customArtworkUri)) {
                 const customArtworkFile = new File(track.customArtworkUri);
                 if (customArtworkFile.exists) customArtworkFile.delete();
               }
@@ -4437,7 +5105,7 @@ function MusicPlayer() {
             setNotice(`Song removed, but its local file could not be deleted: ${errorMessage(error)}`);
             return;
           }
-          setNotice(playlistCleanupWarning ?? 'Song removed from your offline library.');
+          setNotice(playlistCleanupWarning ?? ignoreSaveWarning ?? 'Song removed from your offline library.');
         } catch (error) {
           setNotice(`Could not remove this song: ${errorMessage(error)}`);
         }
@@ -4446,14 +5114,31 @@ function MusicPlayer() {
 
     if (Platform.OS === 'web') {
       if (globalThis.confirm(`${track.title} will be removed from WaveDeck.`)) {
-        removeFromLibrary();
+        removeFromLibrary(Boolean(track.sourceUri && dropFolderUri));
       }
+      return;
+    }
+
+    if (dropFolderUri && track.sourceUri) {
+      Alert.alert(
+        'Remove this song?',
+        `${track.title} will be removed from WaveDeck. You can also ignore its folder file so automatic folder scans skip it.`,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          { text: 'Remove only', onPress: () => removeFromLibrary(false) },
+          {
+            text: 'Remove & ignore',
+            style: 'destructive',
+            onPress: () => removeFromLibrary(true),
+          },
+        ],
+      );
       return;
     }
 
     Alert.alert('Remove this song?', `${track.title} will be removed from WaveDeck.`, [
       { text: 'Cancel', style: 'cancel' },
-      { text: 'Remove', style: 'destructive', onPress: removeFromLibrary },
+      { text: 'Remove', style: 'destructive', onPress: () => removeFromLibrary(false) },
     ]);
   };
 
@@ -4537,6 +5222,275 @@ function MusicPlayer() {
       setNotice('Listening analytics exported.');
     } catch (error) {
       setNotice(`Could not export analytics: ${errorMessage(error)}`);
+    }
+  };
+
+  const exportLibraryBackup = async () => {
+    const backup = {
+      version: 1,
+      exportedAt: Date.now(),
+      tracks: tracksRef.current.map((track) => ({
+        id: track.id,
+        sourceUri: track.sourceUri,
+        fileName: track.fileName,
+        favorite: track.favorite === true,
+        bookmarks: track.bookmarks ?? [],
+        replayGainDb: track.replayGainDb,
+        metadataOverrides: track.metadataOverrides,
+        playCount: track.playCount ?? 0,
+        listeningSeconds: track.listeningSeconds ?? 0,
+        dailyListening: track.dailyListening ?? {},
+        completedCount: track.completedCount ?? 0,
+        skippedCount: track.skippedCount ?? 0,
+        firstPlayedAt: track.firstPlayedAt,
+        lastPlayedAt: track.lastPlayedAt,
+      })),
+      playlists: playlistsRef.current
+        .filter((playlist) => !playlist.generatedByAi)
+        .map((playlist) => ({
+          id: playlist.id,
+          name: playlist.name,
+          trackIds: playlist.trackIds,
+          createdAt: playlist.createdAt,
+          updatedAt: playlist.updatedAt,
+        })),
+      customEqPresets,
+    };
+    const content = JSON.stringify(backup, null, 2);
+    try {
+      if (Platform.OS === 'web') {
+        const blob = new Blob([content], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = 'wavedeck-library-backup.json';
+        anchor.click();
+        URL.revokeObjectURL(url);
+      } else {
+        const file = new File(Paths.cache, 'wavedeck-library-backup.json');
+        file.create({ overwrite: true, intermediates: true });
+        await file.write(content);
+        await File.preview(file);
+      }
+      setNotice('Library metadata & playlists backup exported.');
+    } catch (error) {
+      setNotice(`Could not export library backup: ${errorMessage(error)}`);
+    }
+  };
+
+  const importLibraryBackup = async () => {
+    try {
+      isPickingSystemMediaRef.current = true;
+      let result: DocumentPicker.DocumentPickerResult;
+      try {
+        result = await DocumentPicker.getDocumentAsync({
+          type: ['application/json', '*/*'],
+          multiple: false,
+          copyToCacheDirectory: true,
+        });
+      } finally {
+        isPickingSystemMediaRef.current = false;
+      }
+      if (result.canceled || result.assets.length === 0) return;
+      const asset = result.assets[0];
+      const text =
+        Platform.OS === 'web' && asset.file
+          ? await asset.file.text()
+          : await new File(asset.uri).text();
+      const parsed: unknown = JSON.parse(text);
+      if (typeof parsed !== 'object' || parsed === null || (parsed as { version?: unknown }).version !== 1) {
+        setNotice('Selected file is not a valid WaveDeck library backup.');
+        return;
+      }
+      const backup = parsed as {
+        tracks?: unknown[];
+        playlists?: unknown[];
+        customEqPresets?: unknown[];
+      };
+
+      const backedTracks = Array.isArray(backup.tracks) ? backup.tracks : [];
+      let matchedTracksCount = 0;
+      const remappedTrackId = new Map<string, string>();
+      const updatedTracks = await updateLibrary((currentTracks) => {
+        const byId = new Map(currentTracks.map((track) => [track.id, track]));
+        const bySourceUri = new Map<string, Track>();
+        const byFileName = new Map<string, Track>();
+        for (const track of currentTracks) {
+          if (track.sourceUri) bySourceUri.set(track.sourceUri, track);
+          byFileName.set(track.fileName.toLocaleLowerCase(), track);
+        }
+        const updatesById = new Map<string, Track>();
+        for (const rawEntry of backedTracks) {
+          if (typeof rawEntry !== 'object' || rawEntry === null) continue;
+          const entry = rawEntry as Record<string, unknown>;
+          const backedId = typeof entry.id === 'string' ? entry.id : '';
+          const backedSource = typeof entry.sourceUri === 'string' ? entry.sourceUri : '';
+          const backedFile = typeof entry.fileName === 'string' ? entry.fileName.toLocaleLowerCase() : '';
+          const target =
+            (backedId && byId.get(backedId)) ||
+            (backedSource && bySourceUri.get(backedSource)) ||
+            (backedFile && byFileName.get(backedFile));
+          if (!target) continue;
+          matchedTracksCount += 1;
+          if (backedId) remappedTrackId.set(backedId, target.id);
+          const backedBookmarks = Array.isArray(entry.bookmarks)
+            ? entry.bookmarks.filter(isTrackBookmark)
+            : [];
+          const existingBookmarks = target.bookmarks ?? [];
+          const mergedBookmarks = [...existingBookmarks];
+          for (const bm of backedBookmarks) {
+            if (
+              !mergedBookmarks.some(
+                (existing) =>
+                  existing.id === bm.id ||
+                  Math.abs(existing.position - bm.position) < 0.5,
+              )
+            ) {
+              mergedBookmarks.push(bm);
+            }
+          }
+          mergedBookmarks.sort((first, second) => first.position - second.position);
+          const mergedDailyListening: Record<string, number> = {
+            ...(target.dailyListening ?? {}),
+          };
+          if (typeof entry.dailyListening === 'object' && entry.dailyListening !== null) {
+            for (const [day, seconds] of Object.entries(
+              entry.dailyListening as Record<string, unknown>,
+            )) {
+              if (typeof seconds === 'number' && Number.isFinite(seconds) && seconds >= 0) {
+                mergedDailyListening[day] = Math.max(
+                  mergedDailyListening[day] ?? 0,
+                  seconds,
+                );
+              }
+            }
+          }
+          const overrides = sanitizeMetadataOverrides(entry.metadataOverrides);
+          const finiteNonNeg = (value: unknown) =>
+            typeof value === 'number' && Number.isFinite(value) && value >= 0
+              ? value
+              : undefined;
+          const backedFirstPlayed = finiteNonNeg(entry.firstPlayedAt);
+          const backedLastPlayed = finiteNonNeg(entry.lastPlayedAt);
+          updatesById.set(target.id, {
+            ...target,
+            favorite: typeof entry.favorite === 'boolean' ? entry.favorite : target.favorite,
+            bookmarks: mergedBookmarks.length > 0 ? mergedBookmarks : undefined,
+            replayGainDb:
+              typeof entry.replayGainDb === 'number' &&
+              Number.isFinite(entry.replayGainDb) &&
+              entry.replayGainDb >= -30 &&
+              entry.replayGainDb <= 24
+                ? entry.replayGainDb
+                : target.replayGainDb,
+            metadataOverrides: overrides ?? target.metadataOverrides,
+            title: overrides?.title?.trim() || target.title,
+            artist: overrides?.artist?.trim() || target.artist,
+            album: overrides?.album ?? target.album,
+            albumArtist: overrides?.albumArtist ?? target.albumArtist,
+            composer: overrides?.composer ?? target.composer,
+            genre: overrides?.genre ?? target.genre,
+            year: overrides?.year ?? target.year,
+            bpm: overrides?.bpm ?? target.bpm,
+            trackNumber: overrides?.trackNumber ?? target.trackNumber,
+            discNumber: overrides?.discNumber ?? target.discNumber,
+            comments: overrides?.comments ?? target.comments,
+            playCount: Math.max(
+              target.playCount ?? 0,
+              finiteNonNeg(entry.playCount) ?? 0,
+            ),
+            listeningSeconds: Math.max(
+              target.listeningSeconds ?? 0,
+              finiteNonNeg(entry.listeningSeconds) ?? 0,
+            ),
+            completedCount: Math.max(
+              target.completedCount ?? 0,
+              finiteNonNeg(entry.completedCount) ?? 0,
+            ),
+            skippedCount: Math.max(
+              target.skippedCount ?? 0,
+              finiteNonNeg(entry.skippedCount) ?? 0,
+            ),
+            dailyListening:
+              Object.keys(mergedDailyListening).length > 0
+                ? mergedDailyListening
+                : undefined,
+            firstPlayedAt:
+              target.firstPlayedAt !== undefined && backedFirstPlayed !== undefined
+                ? Math.min(target.firstPlayedAt, backedFirstPlayed)
+                : target.firstPlayedAt ?? backedFirstPlayed,
+            lastPlayedAt:
+              target.lastPlayedAt !== undefined && backedLastPlayed !== undefined
+                ? Math.max(target.lastPlayedAt, backedLastPlayed)
+                : target.lastPlayedAt ?? backedLastPlayed,
+          });
+        }
+        return currentTracks.map((track) => updatesById.get(track.id) ?? track);
+      });
+      syncActiveTrackSnapshots(updatedTracks);
+      const availableTrackIds = new Set(updatedTracks.map((track) => track.id));
+
+      let restoredPlaylistsCount = 0;
+      if (Array.isArray(backup.playlists)) {
+        await updatePlaylists((currentPlaylists) => {
+          const existingNames = new Set(
+            currentPlaylists.map((playlist) => playlist.name.toLocaleLowerCase()),
+          );
+          const additions: Playlist[] = [];
+          for (const rawPlaylist of backup.playlists ?? []) {
+            if (!isPlaylist(rawPlaylist)) continue;
+            const mappedIds = rawPlaylist.trackIds
+              .map((id) => remappedTrackId.get(id) ?? id)
+              .filter((id) => availableTrackIds.has(id));
+            if (existingNames.has(rawPlaylist.name.toLocaleLowerCase())) continue;
+            existingNames.add(rawPlaylist.name.toLocaleLowerCase());
+            additions.push({
+              ...rawPlaylist,
+              id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+              trackIds: mappedIds,
+              generatedByAi: false,
+            });
+            restoredPlaylistsCount += 1;
+          }
+          return additions.length > 0 ? [...currentPlaylists, ...additions] : currentPlaylists;
+        });
+      }
+
+      if (Array.isArray(backup.customEqPresets)) {
+        const validEq = backup.customEqPresets.filter((item): item is CustomEqualizerPreset => {
+          if (typeof item !== 'object' || item === null) return false;
+          const candidate = item as Partial<CustomEqualizerPreset>;
+          return (
+            typeof candidate.id === 'string' &&
+            typeof candidate.name === 'string' &&
+            Array.isArray(candidate.bands) &&
+            candidate.bands.length === EQUALIZER_BANDS.length &&
+            candidate.bands.every((b) => typeof b === 'number' && Number.isFinite(b) && b >= -12 && b <= 12) &&
+            (candidate.routeName === undefined || typeof candidate.routeName === 'string')
+          );
+        });
+        if (validEq.length > 0) {
+          setCustomEqPresets((current) => {
+            const seen = new Set(current.map((p) => p.name.toLocaleLowerCase()));
+            const merged = [...current];
+            for (const preset of validEq) {
+              if (!seen.has(preset.name.toLocaleLowerCase())) {
+                seen.add(preset.name.toLocaleLowerCase());
+                merged.push(preset);
+              }
+            }
+            return merged;
+          });
+        }
+      }
+
+      setNotice(
+        `Backup restored: updated ${matchedTracksCount} tracks and added ${restoredPlaylistsCount} playlists.`,
+      );
+    } catch (error) {
+      if (!isPickerCancelled(error)) {
+        setNotice(`Could not restore library backup: ${errorMessage(error)}`);
+      }
     }
   };
 
@@ -4637,30 +5591,55 @@ function MusicPlayer() {
         .split(/\r?\n/)
         .find((line) => line.startsWith('#PLAYLIST:'));
       const importedName = playlistNameLine?.replace('#PLAYLIST:', '').trim() || 'Imported playlist';
-      const entries = content
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => line && !line.startsWith('#'));
+      const rawLines = content.split(/\r?\n/).map((line) => line.trim());
+      const entries: { uri: string; extinfTitle?: string }[] = [];
+      let pendingExtinfTitle: string | undefined;
+      for (const rawLine of rawLines) {
+        if (!rawLine) continue;
+        if (rawLine.startsWith('#EXTINF:')) {
+          const commaIndex = rawLine.indexOf(',');
+          pendingExtinfTitle = commaIndex >= 0
+            ? rawLine.slice(commaIndex + 1).trim() || undefined
+            : undefined;
+          continue;
+        }
+        if (rawLine.startsWith('#')) continue;
+        entries.push({ uri: rawLine, extinfTitle: pendingExtinfTitle });
+        pendingExtinfTitle = undefined;
+      }
       const matchedIds: string[] = [];
       const missing: string[] = [];
+      const ambiguous: string[] = [];
       const duplicates: string[] = [];
       const unsupported: string[] = [];
       for (const entry of entries) {
-        const match = matchM3uLibraryEntry(entry, tracksRef.current);
-        if (match) {
-          if (matchedIds.includes(match.id)) {
-            duplicates.push(entry);
-          } else if (match.unavailable === true) {
-            unsupported.push(entry);
+        const result = matchM3uLibraryEntryDetailed(
+          entry.uri,
+          tracksRef.current,
+          entry.extinfTitle,
+        );
+        if (result.track) {
+          if (matchedIds.includes(result.track.id)) {
+            duplicates.push(entry.uri);
+          } else if (result.track.unavailable === true) {
+            unsupported.push(entry.uri);
           } else {
-            matchedIds.push(match.id);
+            matchedIds.push(result.track.id);
           }
+        } else if (result.matchType === 'ambiguous') {
+          ambiguous.push(entry.uri);
         } else {
-          missing.push(entry);
+          missing.push(entry.uri);
         }
       }
       if (matchedIds.length === 0) {
-        setNotice(`No library tracks matched this playlist. ${missing.length} entries were missing.`);
+        setNotice(
+          `No library tracks matched this playlist.${missing.length ? ` ${missing.length} missing.` : ''}${
+            ambiguous.length
+              ? ` ${ambiguous.length} ambiguous filename match${ambiguous.length === 1 ? '' : 'es'} skipped (use JSON Library Backup for exact matches).`
+              : ''
+          }`,
+        );
         return;
       }
       let finalName = importedName;
@@ -4682,7 +5661,7 @@ function MusicPlayer() {
         },
       ]);
       setNotice(
-        `Imported ${matchedIds.length} track${matchedIds.length === 1 ? '' : 's'}${missing.length ? `; ${missing.length} missing` : ''}${duplicates.length ? `; ${duplicates.length} duplicate` : ''}${unsupported.length ? `; ${unsupported.length} unavailable/unsupported` : ''}.`,
+        `Imported ${matchedIds.length} track${matchedIds.length === 1 ? '' : 's'}${missing.length ? `; ${missing.length} missing` : ''}${ambiguous.length ? `; ${ambiguous.length} ambiguous skipped` : ''}${duplicates.length ? `; ${duplicates.length} duplicate` : ''}${unsupported.length ? `; ${unsupported.length} unavailable/unsupported` : ''}.`,
       );
     } catch (error) {
       setNotice(`Could not import playlist: ${errorMessage(error)}`);
@@ -4739,17 +5718,37 @@ function MusicPlayer() {
           lastPlayedAt?: number;
           dailyListening: Record<string, number>;
         };
-        await updateLibrary((currentTracks) =>
+        const mergedFavorite =
+          keeper.favorite === true || duplicates.some((duplicate) => duplicate.favorite === true);
+        const mergedBookmarks = [...(keeper.bookmarks ?? [])];
+        for (const duplicate of duplicates) {
+          for (const bookmark of duplicate.bookmarks ?? []) {
+            if (
+              !mergedBookmarks.some(
+                (existing) =>
+                  existing.id === bookmark.id ||
+                  Math.abs(existing.position - bookmark.position) < 0.5,
+              )
+            ) {
+              mergedBookmarks.push(bookmark);
+            }
+          }
+        }
+        mergedBookmarks.sort((first, second) => first.position - second.position);
+        const updatedTracks = await updateLibrary((currentTracks) =>
           currentTracks
             .map((track) => {
               if (track.id !== keeper.id) return track;
               return {
                 ...track,
                 ...mergedStatistics,
+                ...(mergedFavorite ? { favorite: true } : {}),
+                ...(mergedBookmarks.length > 0 ? { bookmarks: mergedBookmarks } : {}),
               };
             })
             .filter((track) => !duplicateIds.has(track.id)),
         );
+        syncActiveTrackSnapshots(updatedTracks);
         await updatePlaylists((currentPlaylists) =>
           currentPlaylists.map((playlist) => ({
             ...playlist,
@@ -4761,13 +5760,18 @@ function MusicPlayer() {
             updatedAt: Date.now(),
           })),
         );
+        const updatedKeeper =
+          updatedTracks.find((track) => track.id === keeper.id) ?? keeper;
         const nextQueue = playbackQueueRef.current
-          .map((track) => duplicateIds.has(track.id) ? keeper : track)
+          .map((track) => (duplicateIds.has(track.id) ? updatedKeeper : track))
           .filter((track, index, queue) =>
             queue.findIndex((item) => item.id === track.id) === index
           );
         setPlaybackQueueSynced(nextQueue);
-        if (currentTrack && duplicateIds.has(currentTrack.id)) {
+        if (incomingTrackRef.current && duplicateIds.has(incomingTrackRef.current.id)) {
+          cancelPendingCrossfade();
+        }
+        if (currentTrackRef.current && duplicateIds.has(currentTrackRef.current.id)) {
           const keeperFromQueue = nextQueue.find((track) => track.id === keeper.id);
           if (keeperFromQueue) {
             if (playbackPlayingRef.current) {
@@ -4797,8 +5801,13 @@ function MusicPlayer() {
             clearCurrentPlayback(false);
           }
         }
+        const retainedArtworkUris = new Set(
+          updatedTracks.flatMap(
+            (item) => [item.artworkUri, item.customArtworkUri].filter(Boolean) as string[],
+          ),
+        );
         const deleteDuplicateFile = (uri: string | undefined) => {
-          if (!uri) return;
+          if (!uri || retainedArtworkUris.has(uri)) return;
           try {
             const file = new File(uri);
             if (file.exists) file.delete();
@@ -4809,12 +5818,21 @@ function MusicPlayer() {
         for (const duplicate of duplicates) {
           if (Platform.OS === 'web') {
             if (duplicate.uri) revokeWebObjectUrl(duplicate.uri);
-            if (duplicate.artworkUri) revokeWebObjectUrl(duplicate.artworkUri);
-            if (duplicate.customArtworkUri) revokeWebObjectUrl(duplicate.customArtworkUri);
+            if (duplicate.artworkUri && !retainedArtworkUris.has(duplicate.artworkUri)) {
+              revokeWebObjectUrl(duplicate.artworkUri);
+            }
+            if (duplicate.customArtworkUri && !retainedArtworkUris.has(duplicate.customArtworkUri)) {
+              revokeWebObjectUrl(duplicate.customArtworkUri);
+            }
             await removeWebAudio(duplicate.id);
           } else {
-            if (duplicate.uri !== duplicate.sourceUri) {
-              deleteDuplicateFile(duplicate.uri);
+            if (duplicate.uri !== duplicate.sourceUri && !updatedTracks.some((item) => item.uri === duplicate.uri)) {
+              try {
+                const file = new File(duplicate.uri);
+                if (file.exists) file.delete();
+              } catch (cleanupError) {
+                console.warn(`Could not delete duplicate file: ${errorMessage(cleanupError)}`);
+              }
             }
             deleteDuplicateFile(duplicate.artworkUri);
             deleteDuplicateFile(duplicate.customArtworkUri);
@@ -5103,6 +6121,29 @@ function MusicPlayer() {
           </View>
           <Text style={styles.trackTag}>{unavailableLabel}</Text>
         </Pressable>
+        {!unavailable && (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              item.favorite
+                ? `Remove ${item.title} from favorites`
+                : `Add ${item.title} to favorites`
+            }
+            accessibilityState={{ selected: item.favorite === true }}
+            onPress={() => toggleTrackFavorite(item)}
+            hitSlop={8}
+            style={styles.trackFavoriteButton}
+          >
+            <Text
+              style={[
+                styles.trackFavoriteGlyph,
+                item.favorite && { color: COLORS.accent },
+              ]}
+            >
+              {item.favorite ? '♥' : '♡'}
+            </Text>
+          </Pressable>
+        )}
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={`More options for ${item.title}`}
@@ -5310,6 +6351,15 @@ function MusicPlayer() {
     />
   );
 
+  const currentLrcLines = useMemo(
+    () => parseLrcLyrics(currentTrack?.lyrics ?? currentTrack?.metadata?.Lyrics ?? ''),
+    [currentTrack?.lyrics, currentTrack?.metadata?.Lyrics],
+  );
+  const activeLrcIndex = useMemo(
+    () => findActiveLrcIndex(currentLrcLines, playback.currentTime),
+    [currentLrcLines, playback.currentTime],
+  );
+
   return (
     <SafeAreaView style={styles.safeArea} edges={['top', 'left', 'right']}>
       <StatusBar style={isLightTheme ? 'dark' : 'light'} />
@@ -5346,6 +6396,13 @@ function MusicPlayer() {
             settings={iptvSettings}
             onSettingsChange={updateIptvSettings}
             theme={theme}
+            sleepTimerRemainingMinutes={sleepTimerRemainingMinutes}
+            sleepTimerPauseVersion={iptvSleepPauseVersion}
+            onOpenSleepTimer={() => setIsSleepTimerOpen(true)}
+            onActivateTab={() => {
+              setIsIptvTab(true);
+              setIsSettingsOpen(false);
+            }}
           />
         </View>
       )}
@@ -5443,6 +6500,21 @@ function MusicPlayer() {
                   style={[styles.settingSwitch, { backgroundColor: gaplessPlayback ? COLORS.accent : COLORS.controlBorder }]}
                 >
                   <View style={[styles.settingSwitchKnob, { alignSelf: gaplessPlayback ? 'flex-end' : 'flex-start', backgroundColor: gaplessPlayback ? COLORS.ink : COLORS.primaryText }]} />
+                </Pressable>
+              </View>
+              <View style={styles.settingRow}>
+                <View style={styles.settingCopy}>
+                  <Text style={styles.settingTitle}>ReplayGain loudness</Text>
+                  <Text style={styles.settingDescription}>Normalize volume using embedded ReplayGain tags.</Text>
+                </View>
+                <Pressable
+                  accessibilityRole="switch"
+                  accessibilityLabel="ReplayGain loudness normalization"
+                  accessibilityState={{ checked: replayGainEnabled }}
+                  onPress={() => setReplayGainEnabled((value) => !value)}
+                  style={[styles.settingSwitch, { backgroundColor: replayGainEnabled ? COLORS.accent : COLORS.controlBorder }]}
+                >
+                  <View style={[styles.settingSwitchKnob, { alignSelf: replayGainEnabled ? 'flex-end' : 'flex-start', backgroundColor: replayGainEnabled ? COLORS.ink : COLORS.primaryText }]} />
                 </Pressable>
               </View>
               <View style={styles.settingRow}>
@@ -5698,6 +6770,22 @@ function MusicPlayer() {
                 style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
               >
                 <Text style={styles.addMenuOptionText}>Import M3U/M3U8 playlist</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Export library backup"
+                onPress={() => void exportLibraryBackup()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Export library backup (JSON)</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Restore library backup"
+                onPress={() => void importLibraryBackup()}
+                style={({ pressed }) => [styles.addMenuOption, pressed && styles.buttonPressed]}
+              >
+                <Text style={styles.addMenuOptionText}>Restore library backup (JSON)</Text>
               </Pressable>
               <Pressable
                 accessibilityRole="button"
@@ -6047,6 +7135,39 @@ function MusicPlayer() {
                           <Text style={styles.addMenuOptionText}>Scan folder now</Text>
                         )}
                       </Pressable>
+                      {ignoredDropSources.length > 0 && (
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Reset ${ignoredDropSources.length} ignored folder songs`}
+                          disabled={isImporting || isScanningDropFolder || isLoading}
+                          onPress={() => {
+                            void AsyncStorage.removeItem(IGNORED_DROP_SOURCES_KEY)
+                              .then(() => {
+                                ignoredDropSourcesRef.current = [];
+                                setIgnoredDropSources([]);
+                                setNotice(
+                                  'Cleared ignored drop-folder tracks. Scan folder now to re-import removed files.',
+                                );
+                              })
+                              .catch((error: unknown) => {
+                                setNotice(
+                                  `Could not clear ignored folder tracks: ${errorMessage(error)}`,
+                                );
+                              });
+                          }}
+                          style={({ pressed }) => [
+                            styles.addMenuOption,
+                            pressed && styles.buttonPressed,
+                            (isImporting || isScanningDropFolder || isLoading) &&
+                              styles.buttonDisabled,
+                          ]}
+                        >
+                          <Text style={styles.addMenuOptionText}>
+                            Reset {ignoredDropSources.length} ignored folder{' '}
+                            {ignoredDropSources.length === 1 ? 'song' : 'songs'}
+                          </Text>
+                        </Pressable>
+                      )}
                     </>
                   )}
                 </>
@@ -6294,6 +7415,9 @@ function MusicPlayer() {
         onTogglePlayback={togglePlayback}
         onRepeatChange={() => {
           if (!isRepeating && !isRepeatAll) {
+            cancelPendingCrossfade();
+            stopAfterCurrentTrackRef.current = false;
+            setStopAfterCurrentTrack(false);
             setIsRepeating(true);
           } else if (isRepeating) {
             setIsRepeating(false);
@@ -6302,6 +7426,40 @@ function MusicPlayer() {
             setIsRepeatAll(false);
           }
         }}
+        onToggleFavorite={() => {
+          if (currentTrack) toggleTrackFavorite(currentTrack);
+        }}
+        abLoop={{
+          a: abLoop.a,
+          b: abLoop.b,
+          active:
+            normalizeAbLoopBounds(abLoop.a, abLoop.b, playback.duration) !== null,
+        }}
+        onSetLoopA={() => {
+          const nextA = Math.max(0, playback.currentTime);
+          setAbLoop((prev) => ({
+            a: nextA,
+            b: prev.b !== null && prev.b - nextA >= 0.5 ? prev.b : null,
+          }));
+        }}
+        onSetLoopB={() => {
+          const nextB = Math.max(0, playback.currentTime);
+          const effectiveA = abLoop.a ?? 0;
+          if (nextB - effectiveA < 0.5) {
+            setNotice('Loop end must be at least 0.5 seconds after loop start.');
+            return;
+          }
+          setAbLoop({ a: effectiveA, b: nextB });
+        }}
+        onClearAbLoop={() => setAbLoop({ a: null, b: null })}
+        onAddBookmark={(label) => {
+          if (currentTrack) addTrackBookmark(currentTrack, playback.currentTime, label);
+        }}
+        onDeleteBookmark={(bookmarkId) => {
+          if (currentTrack) deleteTrackBookmark(currentTrack, bookmarkId);
+        }}
+        lrcLines={currentLrcLines}
+        activeLrcIndex={activeLrcIndex}
       />
       <Modal
         animationType="slide"
@@ -6383,6 +7541,7 @@ function MusicPlayer() {
         onMoveTrack={moveQueueTrack}
         onDragStateChange={setDraggingQueueTrackId}
         onRemoveTrack={removeQueueTrack}
+        onSaveAsPlaylist={() => void saveQueueAsPlaylist()}
       />
       <TrackOptionsSheet
         track={trackOptionsTrack}
@@ -6395,6 +7554,23 @@ function MusicPlayer() {
         }}
         onAddToQueue={() => {
           if (trackOptionsTrack) addTracksToQueue([trackOptionsTrack], trackOptionsTrack.title);
+          setTrackOptionsTrack(null);
+        }}
+        onPlayNext={() => {
+          if (trackOptionsTrack) playTrackNext(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onToggleFavorite={() => {
+          if (trackOptionsTrack) toggleTrackFavorite(trackOptionsTrack);
+          setTrackOptionsTrack(null);
+        }}
+        onOpenBookmarks={() => {
+          if (trackOptionsTrack) {
+            if (currentTrack?.id !== trackOptionsTrack.id) {
+              playTrack(trackOptionsTrack);
+            }
+            setIsPlayerOpen(true);
+          }
           setTrackOptionsTrack(null);
         }}
         onManagePlaylists={() => {
@@ -6686,9 +7862,30 @@ function MusicPlayer() {
       <SleepTimerSheet
         visible={isSleepTimerOpen}
         selectedMinutes={sleepTimerMinutes}
+        stopAfterCurrentTrack={stopAfterCurrentTrack}
         styles={styles}
         onClose={() => setIsSleepTimerOpen(false)}
+        onToggleStopAfterTrack={() => {
+          const next = !stopAfterCurrentTrack;
+          stopAfterCurrentTrackRef.current = next;
+          setStopAfterCurrentTrack(next);
+          if (next) {
+            cancelPendingCrossfade();
+            if (isRepeating) setIsRepeating(false);
+            setSleepTimerMinutes(0);
+            setSleepTimerEndsAt(null);
+            setSleepTimerRemainingMinutes(0);
+            void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
+          }
+          setNotice(
+            next
+              ? 'Playback will stop after the current song finishes.'
+              : 'Stop after current song canceled.',
+          );
+          setIsSleepTimerOpen(false);
+        }}
         onSelect={(minutes) => {
+          setStopAfterCurrentTrack(false);
           setSleepTimerMinutes(minutes);
           const endAt = minutes > 0 ? Date.now() + minutes * 60_000 : null;
           setSleepTimerEndsAt(endAt);
@@ -6710,6 +7907,11 @@ function MusicPlayer() {
         onClose={() => setIsEqualizerOpen(false)}
         settings={equalizerSettings}
         visible={isEqualizerOpen}
+        customPresets={customEqPresets}
+        audioRouteLabel={Platform.OS === 'web' ? undefined : audioRouteName}
+        onSaveCustomPreset={saveCustomEqPreset}
+        onRenameCustomPreset={renameCustomEqPreset}
+        onDeleteCustomPreset={deleteCustomEqPreset}
       />
     </SafeAreaView>
   );
@@ -7385,6 +8587,18 @@ function createStyles(COLORS: ThemeColors, isLight: boolean) {
     alignItems: 'center',
     justifyContent: 'center',
     marginLeft: 4,
+  },
+  trackFavoriteButton: {
+    width: 32,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 2,
+  },
+  trackFavoriteGlyph: {
+    color: COLORS.secondaryText,
+    fontSize: 16,
+    lineHeight: 20,
   },
   trackOptionsIcon: {
     flexDirection: 'row',

@@ -1,8 +1,9 @@
 import Slider from '@react-native-community/slider';
-import { useMemo } from 'react';
-import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import { useMemo, useState } from 'react';
+import { Modal, Platform, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { BlurView } from 'expo-blur';
 import GlassSurface from './GlassSurface';
+import type { CustomEqualizerPreset } from './src/musicTypes';
 import { THEME_COLORS } from './theme';
 
 export type EqualizerSettings = {
@@ -48,13 +49,46 @@ export default function EqualizerSheet({
   onChange,
   onClose,
   light = false,
+  customPresets = [],
+  audioRouteLabel,
+  onSaveCustomPreset,
+  onRenameCustomPreset,
+  onDeleteCustomPreset,
 }: {
   visible: boolean;
   settings: EqualizerSettings;
   onChange: (settings: EqualizerSettings) => void;
   onClose: () => void;
   light?: boolean;
+  customPresets?: CustomEqualizerPreset[];
+  audioRouteLabel?: string;
+  onSaveCustomPreset?: (name: string, routeName?: string) => void;
+  onRenameCustomPreset?: (id: string, nextName: string) => void;
+  onDeleteCustomPreset?: (id: string) => void;
 }) {
+  const [presetName, setPresetName] = useState('');
+  const [bindToRoute, setBindToRoute] = useState(false);
+  const [editingState, setEditingState] = useState<{
+    openSession: boolean;
+    id: string | null;
+    name: string;
+  }>({ openSession: false, id: null, name: '' });
+  const editingPresetId = visible && editingState.openSession ? editingState.id : null;
+  const editingPresetName = visible && editingState.openSession ? editingState.name : '';
+  const setEditingPresetId = (id: string | null) => {
+    setEditingState((prev) => ({
+      openSession: visible,
+      id,
+      name: prev.openSession ? prev.name : '',
+    }));
+  };
+  const setEditingPresetName = (name: string) => {
+    setEditingState((prev) => ({
+      openSession: visible,
+      id: prev.openSession ? prev.id : null,
+      name,
+    }));
+  };
   const COLORS = useMemo(() => {
     const palette = THEME_COLORS[light ? 'light' : 'dark'];
     return {
@@ -140,7 +174,145 @@ export default function EqualizerSheet({
                 </Pressable>
               );
             })}
+            {customPresets.map((preset) => {
+              const selected = preset.bands.every((value, index) => value === settings.bands[index]);
+              return (
+                <View key={preset.id} style={styles.customPresetWrap}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityState={{ selected }}
+                    onPress={() =>
+                      onChange({
+                        ...settings,
+                        enabled: true,
+                        bands: [...preset.bands],
+                      })
+                    }
+                    style={[styles.customPreset, selected && styles.presetSelected]}
+                  >
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.presetText, selected && styles.presetTextSelected]}
+                    >
+                      {preset.name}
+                      {preset.routeName ? ` · ${preset.routeName}` : ''}
+                    </Text>
+                  </Pressable>
+                  {onRenameCustomPreset && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Rename preset ${preset.name}`}
+                      onPress={() => {
+                        setEditingPresetId(preset.id);
+                        setEditingPresetName(preset.name);
+                      }}
+                      style={styles.customPresetAction}
+                    >
+                      <Text style={styles.customPresetDeleteText}>✎</Text>
+                    </Pressable>
+                  )}
+                  {onDeleteCustomPreset && (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Delete preset ${preset.name}`}
+                      onPress={() => {
+                        if (editingPresetId === preset.id) {
+                          setEditingPresetId(null);
+                          setEditingPresetName('');
+                        }
+                        onDeleteCustomPreset(preset.id);
+                      }}
+                      style={styles.customPresetDelete}
+                    >
+                      <Text style={styles.customPresetDeleteText}>×</Text>
+                    </Pressable>
+                  )}
+                </View>
+              );
+            })}
           </ScrollView>
+
+          {editingPresetId && onRenameCustomPreset && (
+            <View style={styles.savePresetRow}>
+              <TextInput
+                accessibilityLabel="Rename custom preset"
+                onChangeText={setEditingPresetName}
+                placeholder="New preset name…"
+                placeholderTextColor={COLORS.muted}
+                style={styles.savePresetInput}
+                value={editingPresetName}
+              />
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  const trimmed = editingPresetName.trim();
+                  if (!trimmed) return;
+                  onRenameCustomPreset(editingPresetId, trimmed);
+                  setEditingPresetId(null);
+                  setEditingPresetName('');
+                }}
+                style={styles.savePresetButton}
+              >
+                <Text style={styles.savePresetButtonText}>RENAME</Text>
+              </Pressable>
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => {
+                  setEditingPresetId(null);
+                  setEditingPresetName('');
+                }}
+                style={styles.routeBindChip}
+              >
+                <Text style={styles.routeBindText}>Cancel</Text>
+              </Pressable>
+            </View>
+          )}
+
+          {onSaveCustomPreset && (
+            <View style={styles.savePresetRow}>
+              <TextInput
+                accessibilityLabel="Custom preset name"
+                onChangeText={setPresetName}
+                placeholder="Save preset name…"
+                placeholderTextColor={COLORS.muted}
+                style={styles.savePresetInput}
+                value={presetName}
+              />
+              {audioRouteLabel ? (
+                <Pressable
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: bindToRoute }}
+                  onPress={() => setBindToRoute((value) => !value)}
+                  style={[styles.routeBindChip, bindToRoute && styles.presetSelected]}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.routeBindText, bindToRoute && styles.presetTextSelected]}
+                  >
+                    {bindToRoute ? '✓ ' : ''}
+                    {audioRouteLabel}
+                  </Text>
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="Save custom equalizer preset"
+                onPress={() => {
+                  const trimmed = presetName.trim();
+                  if (!trimmed) return;
+                  onSaveCustomPreset(
+                    trimmed,
+                    bindToRoute && audioRouteLabel ? audioRouteLabel : undefined,
+                  );
+                  setPresetName('');
+                  setBindToRoute(false);
+                }}
+                style={styles.savePresetButton}
+              >
+                <Text style={styles.savePresetButtonText}>SAVE</Text>
+              </Pressable>
+            </View>
+          )}
 
           <View style={[styles.bandList, !settings.enabled && styles.disabled]}>
             {EQUALIZER_BANDS.map((band, index) => (
@@ -306,6 +478,98 @@ function createStyles(COLORS: {
   },
   presetTextSelected: {
     color: COLORS.accent,
+  },
+  customPresetWrap: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  customPreset: {
+    minWidth: 74,
+    maxWidth: 150,
+    paddingHorizontal: 10,
+    flexShrink: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    minHeight: 36,
+    borderTopLeftRadius: 12,
+    borderBottomLeftRadius: 12,
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderColor: COLORS.controlBorder,
+  },
+  customPresetAction: {
+    minHeight: 36,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderLeftWidth: 0,
+    borderColor: COLORS.controlBorder,
+  },
+  customPresetDelete: {
+    minHeight: 36,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderTopRightRadius: 12,
+    borderBottomRightRadius: 12,
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderLeftWidth: 0,
+    borderColor: COLORS.controlBorder,
+  },
+  customPresetDeleteText: {
+    color: COLORS.muted,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  savePresetRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 14,
+  },
+  savePresetInput: {
+    flex: 1,
+    height: 36,
+    paddingHorizontal: 10,
+    borderRadius: 10,
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderColor: COLORS.controlBorder,
+    color: COLORS.text,
+    fontSize: 12,
+  },
+  routeBindChip: {
+    maxWidth: 110,
+    height: 36,
+    paddingHorizontal: 9,
+    borderRadius: 10,
+    backgroundColor: COLORS.controlSurface,
+    borderWidth: 1,
+    borderColor: COLORS.controlBorder,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  routeBindText: {
+    color: COLORS.secondary,
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  savePresetButton: {
+    height: 36,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    backgroundColor: COLORS.accent,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  savePresetButtonText: {
+    color: COLORS.ink,
+    fontSize: 10,
+    fontWeight: '900',
+    letterSpacing: 0.8,
   },
   bandList: {
     gap: 9,

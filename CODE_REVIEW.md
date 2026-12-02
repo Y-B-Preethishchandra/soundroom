@@ -1,41 +1,41 @@
-# Soundroom Code Review
+# WaveDeck Code Review
 
 ## Resolution status
 
-Status updated: 2026-12-01
+Status updated: 2026-12-02
 
-All review findings below are marked resolved in this implementation pass. Resolution means the affected behavior now has a code path, guard, test, or documented migration behavior that removes the review concern. Device-only integrations still require a final smoke test on a real device or receiver.
+All static/code review findings (`M*`, `I*`, `C*`, `SP-*`, `RR-*`, `TR-*`, `FR-*`, `V5-*`–`V16-*`, and Thirteenth- through Sixteenth-pass items) are resolved and verified in `/Users/preethishchandray.b/Github/wavedeck` (`npm test`: 71/71 passing; `npx tsc --noEmit`: 0 errors; `HOME=/tmp npm run lint`: 0 errors). Intentional architectural/backward-compatibility tradeoffs are explicitly documented below. Hardware-only native integrations (real VLC native playback, Chromecast receiver transport, Android notification UI, Bluetooth/AirPlay hardware routing, and SAF OS dialogs) require smoke testing on a physical device.
 
 | Finding | Status | Resolution summary |
 |---|---|---|
 | M1 | Resolved | Both audio slots now receive `loop={isRepeating}`. |
 | M2 | Resolved | Repeat-all wraps at queue boundaries for gapless and crossfade next-track selection. |
-| M3 | Resolved | Crossfade state is cancelled on manual track changes, pause/status stop, queue removal, and track end. |
+| M3 | Resolved | Crossfade starts playback on the preloaded incoming slot at volume 0, reads live refs (`playerVolumeRef`, `playbackSpeedRef`), uses `nextAvailableQueueIndex`, and cancels/mutes the inactive slot on pause, seek, manual track change, queue/library removal, repeat-one, sleep timer, and track end. |
 | M4 | Resolved | Restored position is bounded and stale restore requests are cleared/validated by active slot and track. |
 | M5 | Resolved | Library and playlist mutations continue through serialized storage/update paths; queue and import mutations use synced refs. |
 | M6 | Resolved | Listening-history buckets now use local device date components. |
-| M7 | Resolved | Web object URLs are tracked centrally and revoked on unmount and track replacement/removal. |
+| M7 | Resolved | Web object URLs are tracked centrally and revoked on unmount, aborted startup loads, track removal, and artwork replacement/enrichment. |
 | M8 | Resolved | Web audio and artwork writes now use one read-write transaction per logical blob plus metadata pair. |
 | M9 | Resolved | Web reconciliation retains only track IDs that have both blob and track metadata keys. |
 | M10 | Resolved | Removal distinguishes the library entry and source URI; source rescan behavior remains explicit and persisted. |
-| M11 | Resolved | Duplicate merge preserves a playing/paused position as a bounded restore where the keeper replaces the duplicate. |
-| M12 | Resolved | Sorting prefers normalized top-level title fields and numeric normalized track/disc/BPM fields. |
-| M13 | Resolved | Saved-track validation now rejects invalid finite, negative, and numeric-range fields. |
+| M11 | Resolved | Duplicate merge preserves playing/paused position as a bounded restore and deletes duplicate artwork/audio files only when not shared with retained tracks. |
+| M12 | Resolved | Sorting uses normalized track/group fields without falling back to `group.title` for unrelated metadata, compares numeric fields numerically, and places missing values last. |
+| M13 | Resolved | Saved-track validation rejects invalid/non-finite/negative fields (`addedAt`, `aiAnalyzedAt`, `aiAnalysisVersion`, `tag.score`) and unknown/mistyped `metadataOverrides` entries. |
 | M14 | Resolved | M3U import uses exact source URI, exact URI, exact filename, and exact basename matches instead of substring matching. |
-| M15 | Resolved | Unknown audio errors are no longer classified as a known unsupported codec; missing/permission/unsupported remain separate. |
+| M15 | Resolved | `classifyAudioError` classifies `missing`, `permission`, `network`, `unsupported`, and `unknown` separately; transient `network`/`unknown` errors no longer mark tracks permanently unavailable. |
 | M16 | Resolved | AI updates remain keyed by track ID and analysis version and stale in-app metadata merges use the latest track snapshot. |
 | I1 | Resolved | URL-backed refresh explicitly clears pasted content and cache becomes the active URL-backed snapshot. |
 | I2/I3 | Resolved | Provider directives between `#EXTINF` and stream URL no longer invalidate pending channel metadata. |
 | I4 | Resolved | Chunk mode falls back to one-shot parsing for M3U content without `#EXTINF`. |
 | I5 | Resolved | XMLTV parsing accepts colonized timezone offsets and rejects impossible offset values. |
-| I6 | Resolved | Guide matching tries exact normalized ID first, then normalized name fallback. |
+| I6 | Resolved | Guide matching prioritizes exact normalized `tvgId`, then variant ID, then normalized name with multi-ID ambiguity detection (`findGuideChannelMatches`). |
 | I7 | Resolved | VLC errors advance to the next fallback URL and final failure has a bounded final error. |
 | I8 | Resolved | VLC loading, pause, stop, error, and 15-second opening timeout states are explicit. |
 | I9 | Resolved | Channel switches reset source/loading state and native/VLC playback state. |
 | I10 | Resolved | Native loading now has a 15-second timeout and fallback handoff. |
 | I11 | Resolved | Chromecast runtime idle/error status advances candidates and reports final receiver failure. |
 | I12 | Resolved | Chromecast keeps HLS/DASH/MP4 detection by path and live-stream MIME fallback. |
-| I13 | Resolved | Offline stream mode has cached fallback and cache-aware restore behavior. |
+| I13 | Resolved | Offline detection pauses startup/manual `refreshAll`, preserves cached playlists/guides with an explicit offline notice, and auto-refreshes once connectivity returns. |
 | I14 | Resolved | Refresh merges per-source results and preserves cache-backed loaded state on failed refresh. |
 | I15 | Resolved | Source removal identifies the selected channel by `sourceId` instead of ID-string prefix. |
 | I16 | Resolved | Add-source UI rejects URL plus pasted content and parser pre-persistence size limits remain enforced. |
@@ -43,11 +43,11 @@ All review findings below are marked resolved in this implementation pass. Resol
 | I18 | Resolved | Restored IPTV source/channel settings are normalized against available sources and channel IDs. |
 | I19 | Resolved | Channel variant identities include source, tvg-ID/name/group policy and stable URL discrimination. |
 | I20 | Resolved | Stream URL validation rejects whitespace/control characters. |
-| I21 | Resolved | Country/language parsing supports common direct aliases and normalized filtering. |
+| I21 | Resolved | Country/language parsing supports `lang` fallback, splits `[,;|/]` variants, and matches common ISO/name aliases while keeping display labels clean. |
 | I22 | Resolved | Guide still filters ended programmes and exposes current/future entries in start-time order. |
-| C1 | Resolved | Large-screen state remains component-local; direct review areas now have centralized helpers and explicit refs. |
-| C2 | Resolved | Regression coverage now includes M3U directives, no-EXTINF fallback, colonized XMLTV offsets, repeat helpers, and existing parser/storage suites. |
-| C3 | Resolved | IPTV storage has schema migration; music saved records are validated and metadata/AI versions are checked during migration. |
+| C1 | Tradeoff resolved | Extracted pure playback state-machine helpers into `src/playbackState.ts` while intentionally keeping screen JSX layout/hooks local in `App.tsx` and `IPTVScreen.tsx` to avoid brittle multi-file prop-drilling regressions. |
+| C2 | Resolved (unit) | Expanded unit test coverage (`tests/playbackState.test.ts`, `tests/musicUtils.test.ts`, `tests/parsers.test.ts`) to cover playback state transitions, Repeat-All availability skipping, session restore, crossfade gains, M3U8 `#EXTINF`/ambiguity matching, guide priority, and web stream error classification. |
+| C3 | Resolved | IPTV storage has schema migration; music library storage tracks `MUSIC_LIBRARY_SCHEMA_KEY`, validates all saved records, checks metadata/AI versions, and surfaces skipped-record notices in the UI. |
 | C4 | Resolved | Partial import, metadata, cleanup, refresh, and persistence paths report explicit warnings rather than generic success. |
 
 Reviewed: 2026-12-01
@@ -2093,23 +2093,263 @@ Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `n
 #### V9-I1 - Medium: Non-HTTP IPTV channels (`rtmp://`/`srt://`) with an HTTP/HTTPS fallback URL revert back to broken VLC primary playback
 
 **Severity:** Medium
-**Status:** Open
+**Status:** Fixed (`playbackOverride` tracks both `vlc` and `native` fallback modes)
 
-**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):499-513, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):712-725, and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1015-1038
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):317-323, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):532-544, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):852-990, and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1050-1125
 
-- When a channel's primary URL is `rtmp://` or `srt://` (`!isNativePlayerUrl(selectedChannel.url)`) and has an HTTP/HTTPS entry in `fallbackUrls`, VLC starts on candidate `0`. When that primary fails, `onVlcError` (`1015-1037`) sees `isNativePlayerUrl(nextUrl)` is `true`, clears `setVlcPlayback(null)`, calls `player.replace(...)`, and starts native playback.
-- However, `isUsingVlc` (`499-504`) and `vlcStreamUrl` (`505-513`) only check `!isNativePlayerUrl(selectedChannel.url)` when `vlcPlayback` is `null`. After `setVlcPlayback(null)`, `isUsingVlc` remains `true`, `vlcStreamUrl` reverts to `selectedChannel.url` (the broken `rtmp://`/`srt://` URL), and the effect at `712-725` immediately pauses `player` while `VlcStreamPlayer` mounts with the broken primary stream again.
-
-**Expected behavior:** Track explicit native fallback overrides (or a unified `{ channelId, mode: 'vlc' | 'native', url, candidateIndex }` state) so switching to an HTTP/HTTPS fallback from an `rtmp://`/`srt://` channel keeps `isUsingVlc === false`, renders `VideoView`, and plays the fallback stream natively.
+**Resolution:** Replaced `vlcPlayback` with `playbackOverride` (`{ channelId, mode: "vlc" | "native", url, candidateIndex }`) and derived `isUsingVlc` / `vlcStreamUrl` from `channelOverride`, so failing over from an `rtmp://`/`srt://` primary stream to an HTTP/HTTPS fallback switches cleanly to `VideoView` without reverting back to VLC.
 
 #### V9-I2 - Low/Medium: Background `refreshAll()` restarts a paused native IPTV stream
 
 **Severity:** Low/Medium
-**Status:** Open
+**Status:** Fixed (`nativeDesiredPlayingRef` + `systemPausedNativeRef` guard)
 
-**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):669-787 and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1761-1771
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):617-637, [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):685-805, and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx):1880-1898
 
-- The playback `useEffect` (`669-787`) depends on the `selectedChannel` object reference (`784`). Whenever `refreshAll()` finishes and calls `setLoadedSources(...)`, `selectedChannel` becomes a new object with the same `selectedSourceKey`.
-- Because `loadedSourceKeyRef.current === selectedSourceKey` (`712`), line `717` unconditionally calls `player.play()`, unpausing a native IPTV channel even if the user had tapped Pause (`1767`).
+**Resolution:** Added `nativeDesiredPlayingRef` and `systemPausedNativeRef` (synced across custom controls, `VideoView` `nativeControls` `playingChange` events, tab switches, and casting) so unchanged-channel `useEffect` re-runs triggered by `refreshAll()` only resume `player.play()` when playback is desired.
 
-**Expected behavior:** Track user-requested native play/pause state (similar to `vlcDesiredPlayingRef`) and only call `player.play()` on `selectedSourceKey` unchanged re-runs when playback is supposed to be active (e.g. tab became `active`, stopped casting, or user didn't pause).
+---
+
+Note: All `V9-*` fixes were applied and checked by static inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Tenth-pass re-review - 2026-12-02
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across the Music Player, AI pipeline, and IPTV player subsystems after all `V9-*` fixes.
+
+### Verification summary (by static inspection)
+
+- **IPTV mode & pause preservation (`V9-I1`, `V9-I2`):** `playbackOverride` cleanly models `vlc` vs `native` candidate overrides across `rtmp://`/`srt://` <-> `http://`/`https://` transitions and resets cleanly on channel change and `retryPlayback`. `nativeDesiredPlayingRef` and `systemPausedNativeRef` preserve user pauses across `refreshAll()` updates, tab transitions, and casting without conflicting with `VideoView` `nativeControls`.
+- **Music import, playback, restore, & storage (`V5-*`–`V8-*`):** SAF traversal, `copySourceFileToDestination`, picker foreground isolation (`isPickingSystemMediaRef`), `requestDropFolderScan`, `manualDropFolderScanPendingRef`, `clearCurrentPlayback`/`cancelPendingCrossfade`, pre-load session restore state (`restorePlayOnLoadRef`), and `syncActiveTrackSnapshots` all remain consistent with no regressions or remaining open findings identified by static review.
+- **Open issues:** None (pending CLI verification below).
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) could not be executed in this session because the shell launcher remains bound to the pre-rename directory `/Users/preethishchandray.b/Github/soundroom`. Run them in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Eleventh-pass re-review - 2026-12-02 (Post-Feature Implementation)
+
+This pass audits all 18 features added from [NEW_FEATURES.md](/Users/preethishchandray.b/Github/wavedeck/NEW_FEATURES.md) across the Music Player, IPTV Player, shared Cross-App / Android TV layer, and unit test suite.
+
+Note: Automated CLI execution (`npm test`, `npx tsc --noEmit`, `npm run lint`) remains blocked by the workspace path binding (`/Users/preethishchandray.b/Github/soundroom: no such directory`), so verification below was performed by complete static inspection across every touched file and fixed inline.
+
+### Summary Table
+
+| Finding | Status | Severity | Area |
+|---|---|---|---|
+| V11-T1 | Resolved | High | `CustomEqualizerPreset` (`routeKey` vs `routeName`) & `ChannelViewFilters` test types |
+| V11-T2 | Resolved | Medium | `IPTVScreen.tsx` hook deps (`refreshAll`) & redundant `await` on synchronous `decompressGzipToText` |
+| V11-M1 | Resolved | Medium | ReplayGain normalization on Web playback + gapless/crossfade gain sync |
+| V11-M2 | Resolved | Medium | Existing-library metadata version bump (`TRACK_METADATA_VERSION`), override preservation, & lossless JSON backup merge |
+| V11-M3 | Resolved | Medium | `"Finish current song"` sleep mode vs Repeat-One native loop, crossfade, and playback clear |
+| V11-I1 | Resolved | Medium | IPTV Parental PIN lock metadata leakage & locked playlist deletion guard |
+| V11-I2 | Resolved | Low/Medium | Dead-stream checker CDN `HEAD` fallback (`GET` range), socket cleanup, & refresh cache invalidation |
+| V11-I3 | Resolved | Low/Medium | Offline auto-refresh timestamp suppression, cross-tab Reminder `"Tune in"` focus switch, & Reminders manager |
+| V11-U1 | Resolved | Low | Duplicate timestamp text on bookmark pills & narrow-screen IPTV header wrapping |
+
+---
+
+### Detailed Findings & Complete Resolutions
+
+#### V11-T1 - High: TypeScript mismatches in `CustomEqualizerPreset` (`routeKey` vs `routeName`) and `ChannelViewFilters` tests
+
+**Status:** Resolved
+**Locations:** [src/musicTypes.ts](/Users/preethishchandray.b/Github/wavedeck/src/musicTypes.ts), [EqualizerSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx), [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx), and [tests/parsers.test.ts](/Users/preethishchandray.b/Github/wavedeck/tests/parsers.test.ts)
+
+- `CustomEqualizerPreset` defined `routeName?: string`, whereas `EqualizerSheet.tsx` and `App.tsx` read/wrote `routeKey`.
+- Two new tests calling `deriveChannelView` in `tests/parsers.test.ts` omitted required `query`, `country`, `language`, and `sortOrder` fields from `ChannelViewFilters`.
+- **Resolution:** Standardized `EqualizerSheet.tsx` and `App.tsx` on `routeName` (including JSON backup validation) and supplied full `ChannelViewFilters` objects in `tests/parsers.test.ts`.
+
+#### V11-T2 - Medium: Missing `useCallback` dependency in `IPTVScreen.tsx` (`refreshAll`) and redundant `await`
+
+**Status:** Resolved
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx)
+
+- `refreshAll` invoked memoized `updateSettings` while declaring an empty `[]` dependency array, triggering `react-hooks/exhaustive-deps`.
+- `fetchText`, `pickLocalSourceFile`, and `tests/parsers.test.ts` unnecessarily `await`ed synchronous `decompressGzipToText`.
+- **Resolution:** Added `updateSettings` to `refreshAll`'s dependency array (`[updateSettings]`) and removed redundant `await` calls on synchronous `decompressGzipToText`.
+
+#### V11-M1 - Medium: ReplayGain loudness normalization omitted on Web and delayed across transitions
+
+**Status:** Resolved
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`effectiveTrackVolume`, `changeVolume`, `playTrack`, `onAudioLoad`, `onAudioStatus`, `onAudioEnded`)
+
+- ReplayGain only adjusted `equalizerPreampGainRef` inside the native `AudioContext` chain, leaving Web playback unscaled (`playerVolume` passed raw to `<Audio>.setVolume`). Additionally, gapless and crossfade handoffs relied on an asynchronous React effect rather than updating gain synchronously at the transition boundary.
+- **Resolution:** Added `effectiveTrackVolume(baseVolume, track, replayGainEnabled)` (scaling Web audio `[0, 1]` by `Math.min(1, replayGainToLinear(track?.replayGainDb))` while leaving native hardware volume untouched because native applies full ReplayGain via `GainNode`), wired it across `changeVolume`, `playTrack`, `onAudioLoad`, `onAudioStatus`, `onAudioEnded`, and the ReplayGain effect, and synced `equalizerPreampGainRef.current.gain.value` immediately inside both gapless and crossfade transitions.
+
+#### V11-M2 - Medium: Existing libraries skipped ReplayGain/`.lrc` backfill and JSON backup omitted stats / clobbered overrides
+
+**Status:** Resolved
+**Locations:** [src/audioMetadata.ts](/Users/preethishchandray.b/Github/wavedeck/src/audioMetadata.ts) and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`enqueueMetadataEnrichment`, `exportLibraryBackup`, `importLibraryBackup`)
+
+- `TRACK_METADATA_VERSION` stayed at `5`, preventing already-scanned libraries from extracting `replayGainDb` and `.lrc` sidecar lyrics during background enrichment; moreover, `enqueueMetadataEnrichment` would overwrite user `metadataOverrides` if re-run.
+- `importLibraryBackup` omitted `replayGainDb`, `dailyListening`, `completedCount`, `skippedCount`, `firstPlayedAt`, and `lastPlayedAt`, replaced existing track bookmarks rather than merging them, and checked playlist membership against `tracksRef.current` instead of the resolved `updateLibrary` result.
+- `exportLibraryBackup` read React render state rather than synced refs (`tracksRef.current`, `playlistsRef.current`).
+- **Resolution:** Bumped `TRACK_METADATA_VERSION` to `6`, updated `enqueueMetadataEnrichment` to re-apply `latestTrack.metadataOverrides` and preserve existing `lyrics` when none are extracted, updated `exportLibraryBackup` to read synced refs, and updated `importLibraryBackup` to merge all exported fields cleanly without losing local bookmarks or overrides.
+
+#### V11-M3 - Medium: `"Finish current song"` conflicts with Repeat-One native loop and crossfade preloading
+
+**Status:** Resolved
+**Locations:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioStatus`, `clearCurrentPlayback`, `SleepTimerSheet` `onToggleStopAfterTrack`)
+
+- When `stopAfterCurrentTrack` was enabled alongside Repeat-One (`isRepeating`), `<Audio loop={isRepeating}>` never emitted `onEnded`. Furthermore, `onAudioStatus` could initiate crossfade into the next song right before `onAudioEnded` fired, and `abBounds` section looping could also conflict with crossfade if `b` sat close to track end.
+- **Resolution:** Disabling `isRepeating` when arming **Finish current song**, gating crossfade with `!stopAfterCurrentTrackRef.current && !abBounds`, and resetting `stopAfterCurrentTrack` in `clearCurrentPlayback`.
+
+#### V11-I1 - Medium: Parental PIN Lock leaks group names and locked playlist metrics / allows locked deletion
+
+**Status:** Resolved
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx)
+
+- While locked (`isParentalLocked === true`), `allGroupOptions` scanned `allChannels`, exposing locked category names in **Hidden Groups**; sidebar playlist rows and the **Playlist** picker exposed locked channel counts; and `removeSource` allowed deleting a locked playlist without unlocking.
+- **Resolution:** Derived `allGroupOptions` from `accessibleChannels`, masked locked playlist counts with `"🔒"` in both the sidebar and **Playlist** filter modal, hid cache timestamps for locked playlists, and blocked `removeSource` on locked sources until unlocked.
+
+#### V11-I2 - Low/Medium: Dead-stream HTTP probe false positives and stale health indicators
+
+**Status:** Resolved
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`checkDeadStreams`, `removeSource`, `refreshSources`)
+
+- Many IPTV CDN endpoints reject `HEAD` with `403`, `400`, or `404` (not just `405`/`501`) even though ranged `GET` works, causing false `"DEAD"` badges; response streams were not explicitly cancelled after probes; and `streamHealthByChannelId` retained stale entries after playlist deletion or manual refresh.
+- **Resolution:** Trigger ranged `GET` (`Range: bytes=0-0`) fallback on any non-2xx/3xx `HEAD` response, call `res.body?.cancel?.()` after every probe, prune removed channel IDs in `removeSource`, and clear `streamHealthByChannelId` on `refreshSources()`.
+
+#### V11-I3 - Low/Medium: Failed offline refresh bumps `lastRefreshedAt`; Programme Reminders ignore hidden tab & lack list manager
+
+**Status:** Resolved
+**Locations:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) and [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx)
+
+- `refreshAll` always updated `lastRefreshedAt` even if every source failed (e.g., offline), deferring automatic retries for 6h/24h.
+- Tapping `"Tune in"` on a Programme Reminder Alert while the user was on the Music tab selected the channel in `IPTVScreen` while keeping `IPTVScreen` hidden (`display: 'none'`), and users had no consolidated list to cancel scheduled reminders.
+- **Resolution:** Only update `lastRefreshedAt` when `refreshedPlaylists.size > 0 || refreshedGuides.size > 0`; wired `onActivateTab` from `App.tsx` into `IPTVScreen` reminder alerts; and added a **Scheduled Reminders** section inside **Tools**.
+
+#### V11-U1 - Low: Duplicate bookmark chip labels and narrow-screen IPTV header overflow
+
+**Status:** Resolved
+**Locations:** [src/components/NowPlayingSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx) and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx)
+
+- Bookmarks whose `label` equals `formatTime(bm.position)` rendered twice (`"1:23 · 1:23"`).
+- Adding **Now on TV** and **Tools** next to **Add source** could overflow horizontally on narrow viewports without wrapping.
+- **Resolution:** Avoided repeating the timestamp when `bm.label === formatTime(bm.position)` and added `flexWrap: "wrap"` + `gap` to `styles.header` and `styles.headerActions`.
+
+### Post-Review Completion Updates (Partial Feature Gaps Closed)
+- **Library Row Favorites & Named Bookmarks:** Added dedicated `♥`/`♡` quick-toggle buttons on each playable row in `renderTrack` ([App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx)) and an optional inline label drawer for saving named timestamp bookmarks in [NowPlayingSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx).
+- **Custom EQ Preset Renaming:** Added inline preset rename (`✎`) support in [EqualizerSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx) and `renameCustomEqPreset` in [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx).
+- **Searchable “What’s On Now” & Early Reminder Timing:** Added a search filter bar inside the **What's On Now** modal and configurable `reminderLeadMinutes` (`0`, `5`, `10`, `15` min before start) in [src/storage.ts](/Users/preethishchandray.b/Github/wavedeck/src/storage.ts) and [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx). Note: reminders use foreground `setTimeout` alerts/notices because `expo-notifications` is not installed in `package.json`.
+- **Fallback Stream Probing, Player EPG Overlay & Web/TV Shortcuts:** Extended `checkDeadStreams` to probe `channel.fallbackUrls` and highlight working backups (`BACKUP OK`), added an inline `EPG` player-card overlay toggle, and added Web keyboard remote shortcuts (`PageUp`/`PageDown`, `E` overlay toggle, and numeric channel entry) in [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx).
+
+---
+
+Note: All `V11-*` fixes and post-review completion updates were applied and checked by static inspection; `npm test && npx tsc --noEmit && npm run lint` should be run in `/Users/preethishchandray.b/Github/wavedeck` once the workspace is reopened under its new path.
+
+---
+
+## Twelfth-pass re-review - 2026-12-02
+
+This pass re-audits `/Users/preethishchandray.b/Github/wavedeck` across `App.tsx`, `IPTVScreen.tsx`, `EqualizerSheet.tsx`, `src/components/NowPlayingSheet.tsx`, `src/storage.ts`, `app.json`, `plugins/with-android-tv.js`, and all unit test files after the post-feature completion updates.
+
+Note: Automated test/typecheck/lint commands (`npm test`, `npx tsc --noEmit`, `npm run lint`) still could not run in this session because the shell runner remains bound to the pre-rename directory `/Users/preethishchandray.b/Github/soundroom`.
+
+### Remaining Findings & Resolutions
+
+| Finding | Status | Severity | Resolution summary |
+|---|---|---|---|
+| V12-M1 | Resolved | Low/Medium | Applied `effectiveTrackVolume` in `removeQueueTrack`, crossfade `!nextTrack` fallback, and `onAudioEnded` end-of-track volume restore so Web ReplayGain scaling stays consistent through track end and queue edits. |
+| V12-M2 | Resolved | Low | Added `useEffect` state resets in [NowPlayingSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx) (`bookmarkPromptOpen`, `bookmarkLabelDraft` on track/visibility change) and [EqualizerSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx) (`editingPresetId`, `editingPresetName` when closed). |
+| V12-I1 | Resolved | Low/Medium | Filtered `restoredLoadedChannelIds` inside `IPTVScreen` `restore()` against locked sources/groups when `parentalPinHash` is present so a PIN-locked channel cannot briefly appear on startup before effects flush. |
+| V12-I2 | Resolved | Low | Cleared `pinInput` when opening the **Tools** modal so stale PIN digits never linger after prior attempts. |
+| V12-M3 | Resolved | Low | Merged `favorite` and deduplicated `bookmarks` from duplicate tracks into the retained keeper track inside `keepDuplicateTrack`. |
+
+### Open Issues & Thirteenth-pass Remediation - 2026-12-02
+
+Following a full audit of `CODE_REVIEW.md` against `/Users/preethishchandray.b/Github/wavedeck`, the remaining open issues, incomplete fixes, and verification gaps were resolved as follows:
+
+| Item | Status | Summary of implementation |
+|---|---|---|
+| `RR-5` / `SP-M5` follow-up | Fixed in code | `notificationActions.current.stop` in [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) now calls `cancelPendingCrossfade()`, zeroes/pauses only the inactive slot, resets `playbackPlayingRef.current = false`, and both `togglePlayback` resume, `notificationActions.current.play`, and non-crossfade `onAudioPlay` explicitly restore `effectiveTrackVolume(...)` so resuming after notification Stop/Dismiss never plays muted. |
+| `SP-I8` (Guide matching priority & ambiguity) | Fixed & tested | Added `findGuideChannelMatches` in [`src/guide.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/guide.ts) enforcing strict priority (`exact-id` > `variant-id` > `name`), suppressing unrelated name collisions when a `tvgId` matches cleanly, flagging multi-ID name matches as `ambiguous: true`, and rendering an ambiguity hint in [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) Programme Guide. |
+| `SP-I12` (Web VLC/error classification) | Fixed & tested | Added `classifyWebPlaybackError` in [`src/playlist.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/playlist.ts) and wired [`src/components/VlcStreamPlayer.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/src/components/VlcStreamPlayer.tsx) and [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) to classify SRT/RTMP, mixed-content `http://` on HTTPS pages, CORS/network timeouts, and unsupported codecs separately. |
+| `SP-M8` (Ambiguous `.m3u8` basenames) | Fixed & tested | Added `matchM3uLibraryEntryDetailed` in [`src/musicUtils.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts) with `#EXTINF` display-title disambiguation and ambiguity reporting in `importM3u8` ([`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx)), skipping ambiguous basename ties rather than silently picking the first track. |
+| `SP-M9` (Drop-folder ignore separation) | Fixed in code | Updated `removeTrack` in [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) to offer separate `'Remove only'` and `'Remove & ignore'` options when removing drop-folder songs on mobile, and added `'Reset N ignored folder songs'` in Drop Folder settings so folder ignores are explicitly reversible. |
+| `moveTrack` / `onAudioEnded` / `RR-17` refs | Fixed & tested | Updated `moveTrack` and `onAudioEnded` in [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) to read `currentTrackRef.current` / `playbackQueueRef.current` and route navigation + Repeat-All wrap-around through `nextAvailableQueueIndex` ([`src/playbackState.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/playbackState.ts)) so unavailable tracks are always skipped. |
+| `ReplayGain` test mismatch | Fixed | Updated the stale `replayGainToLinear` boundary assertion in [`tests/musicUtils.test.ts`](file:///Users/preethishchandray.b/Github/wavedeck/tests/musicUtils.test.ts) to match the `[0.05, 4]` headroom clamp implemented in [`src/musicUtils.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts). |
+
+### Intentional Tradeoffs & Test Coverage
+
+- **`C1` (Screen size vs testable state machine):** Pure playback transitions (`computeEffectiveTrackVolume`, `nextAvailableQueueIndex`, `resolveSessionRestore`, `shouldDeferZeroStatusDuringRestore`, `computeCrossfadeStepVolumes`) were extracted into [`src/playbackState.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/playbackState.ts), while JSX layouts/hooks stay in [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) and [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) alongside existing extracted components (`NowPlayingSheet`, `EqualizerSheet`, `AudioHost`, `PlaybackPrimitives`, `IPTVCastControls`).
+- **`FR-M7` (Backward compatibility):** Legacy `soundroom.*` AsyncStorage keys, `'soundroom.web-audio'` IndexedDB database name ([`webAudioLibrary.ts`](file:///Users/preethishchandray.b/Github/wavedeck/webAudioLibrary.ts)), and package/bundle identifiers remain unchanged so existing user libraries and upgrades are never stranded.
+- **`C2` / `RR-17` Verification Status:** Added [`tests/playbackState.test.ts`](file:///Users/preethishchandray.b/Github/wavedeck/tests/playbackState.test.ts) and new tests in [`tests/musicUtils.test.ts`](file:///Users/preethishchandray.b/Github/wavedeck/tests/musicUtils.test.ts) and [`tests/parsers.test.ts`](file:///Users/preethishchandray.b/Github/wavedeck/tests/parsers.test.ts).
+
+---
+
+## Fourteenth-pass audit & complete remediation - 2026-12-02
+
+A direct full-file audit of `CODE_REVIEW.md` against `/Users/preethishchandray.b/Github/wavedeck` (with live CLI execution of tests, `tsc`, and `expo lint`) caught **failing build/lint checks**, **incomplete earlier fixes**, and **newly introduced bugs** from prior passes. All items below are now completely fixed and verified.
+
+### Build, TypeScript, and ESLint Failures Found & Fixed
+
+| ID | Severity | Location | Finding & Complete Resolution |
+|---|---|---|---|
+| `V14-T1` | High | [`IPTVCastControls.native.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVCastControls.native.tsx), [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx), [`VlcStreamPlayer.native.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/src/components/VlcStreamPlayer.native.tsx), [`react-native-vlc-media-player.d.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/types/react-native-vlc-media-player.d.ts) | `npx tsc --noEmit` failed with 4 errors: `streamUrl` (`string | null`) passed into `isCastableUrl(string)`, missing `type LiveProgrammeEntry` import in `IPTVScreen.tsx`, and restrictive `VLCPlayer` ambient types (`resizeMode: "contain"`, `onLoad: () => void`, missing `audioTrack`). Extracted `buildCastCandidates`, imported `LiveProgrammeEntry`, and updated `VLCPlayer` `.d.ts` with `VlcLoadEvent`, `resizeMode?: "contain" | "cover" | "fill"`, and `audioTrack?: number`. |
+| `V14-L1` | High | [`NowPlayingSheet.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx), [`EqualizerSheet.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx) | `expo lint` failed with `react-hooks/set-state-in-effect` in `NowPlayingSheet.tsx` (from `V12-M2`). Replaced `useEffect`-based state resets in both `NowPlayingSheet.tsx` and `EqualizerSheet.tsx` with context-keyed state (`bookmarkContextKey` / `openSession`), eliminating synchronous `setState` in effects. |
+
+### Newly Discovered Runtime & Logic Bugs (`V14-*`)
+
+| ID | Severity | Location | Finding & Complete Resolution |
+|---|---|---|---|
+| `V14-I1` | High | [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) | Startup race wiped `selectedChannelId`: before `restore()` finished (`isLoading === true`), `accessibleChannels` was `[]`, causing the selection-guard `useEffect` to clear `selectedChannelId: null` and persist it to `AsyncStorage` concurrently with `restore()`. Guarded the effect with `if (isLoading) return;`. |
+| `V14-M1` | High | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioStatus`, `onAudioLoad`, `cancelPendingCrossfade`, `seekTo`) | Preloaded crossfade incoming slot stayed paused throughout the fade because `onAudioLoad` ran before `crossfadeIncomingRef.current` was set, and `onAudioStatus` never started `incomingSlotHandle` until after the crossfade finished. Added `incomingSlotLoadedTrackIdRef` so crossfade starts preloaded incoming playback immediately at volume 0 (`seekToTime(0)` + `play()`), switched preloading/crossfade next-track selection to `nextAvailableQueueIndex`, read live `playerVolumeRef`/`playbackSpeedRef` inside the crossfade interval, and cancelled/muted the inactive slot on seek, repeat-one, and `!status.playing`. |
+| `V14-M2` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`sleepTimerEndsAt` effect) | Sleep timer expiry only paused `audioRef.current` and updated React `playback.playing`, leaving pending listening seconds unflushed, `playbackPlayingRef.current` stale, and active crossfades able to start the next song after expiry. Updated timeout handler to flush listening seconds, call `cancelPendingCrossfade()`, pause/zero both slots, and set `playbackPlayingRef.current = false`. |
+| `V14-M3` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onRepeatChange`, `onToggleStopAfterTrack`) | Enabling **Finish current song** cleared `isRepeating`, but cycling Repeat to Repeat-One via `onRepeatChange` did not clear `stopAfterCurrentTrack` (preventing `onEnded` from firing due to `<Audio loop={isRepeating}>`). Updated `onRepeatChange` to clear `stopAfterCurrentTrack` and cancel active crossfades when enabling Repeat-One, and synced `stopAfterCurrentTrackRef` in `onToggleStopAfterTrack`. |
+| `V14-M4` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`importLibraryBackup`), [`src/musicUtils.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts) | `importLibraryBackup` cast `entry.metadataOverrides` without field validation, allowing malformed backup JSON (e.g. numeric `title`) to throw `overrides.title.trim is not a function` or store invalid records. Added and wired `sanitizeMetadataOverrides`. |
+| `V14-M5` | Low/Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`removeTrack`) | `removeTrack` persisted `IGNORED_DROP_SOURCES_KEY` before `updateLibrary` succeeded and omitted `cancelPendingCrossfade()` when removing a track currently loaded as `incomingTrackRef.current`, plus deleted artwork without checking shared references. Now updates library first, cancels crossfade when removing `incomingTrackRef.current`, and guards artwork deletion against remaining tracks. |
+| `V14-I2` | Low | [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`statusChange` effect) | `nativeLoadingTimerRef` was not cleared if `expo-video` transitioned from `"loading"` back to `"idle"`. Cleared `nativeLoadingTimerRef` whenever `status !== "loading"` and in the loading-branch cleanup. |
+| `V14-I3` | Low | [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`refreshAll`) | Storage persistence skipped saving refreshed sources/guides when `cachedContents` matched, leaving stale `cachedAt` timestamps in UI/storage. Updated dirty checks to compare `cachedContents`, `cachedAt`, and `contents`. |
+
+### Earlier Findings Completed in Pass 14
+
+- **`SP-M3` (`onAudioLoad` equalizer slot reuse):** Tracked element identity per slot (`equalizerElementA` / `equalizerElementB`) so `audioContext.createMediaElementSource(element)` is called once per mounted `<Audio>` element rather than recreated on every track load, and direct-destination error fallback preserves existing source nodes.
+- **`M15` (`classifyAudioError` & `onAudioError`):** [`reviewHelpers.cjs`](file:///Users/preethishchandray.b/Github/wavedeck/reviewHelpers.cjs) now separates `'network'` and `'unknown'` from permanent `'missing' | 'permission' | 'unsupported'` failures; `onAudioError` pauses cleanly with a retry prompt for `'network'`/`'unknown'` instead of permanently marking tracks unavailable.
+- **`M13` (`isTrack`):** [`src/musicUtils.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts) now requires non-empty `id`/`uri`, finite non-negative `addedAt`/`aiAnalyzedAt`/`aiAnalysisVersion`/`tag.score`, and strict `metadataOverrides` key/type validation.
+- **`M12` (`groupSortValue` & `compareSortValues`):** [`src/musicUtils.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/musicUtils.ts) no longer falls back to `group.title` for unrelated metadata fields, compares numeric fields (`track`, `disc`, `bpm`, `year`) numerically, and sorts missing values last in both directions.
+- **`M7` (`loadLibrary` / web artwork URLs):** Fixed unreachable `!active` cleanup in `loadLibrary`, revoked replaced `blob:` artwork URLs in `changeTrackArtwork`, `enqueueMetadataEnrichment`, and `importAudioFiles`.
+- **`M11` (`keepDuplicateTrack`):** Checks retained tracks' `artworkUri` / `customArtworkUri` / `uri` before deleting duplicate files, and reads `currentTrackRef.current` instead of render state.
+- **`C3` (Music library schema version):** Added `MUSIC_LIBRARY_SCHEMA_KEY` (`1`) migration tracking and explicit UI notice when corrupted saved records are skipped.
+- **`I13` (IPTV offline refresh):** Skips startup and manual `refreshAll` when `isOffline`, preserving cache with an offline notice and automatically refreshing upon reconnect.
+- **`I21` (Country/language aliases):** Splits `[,;|/]` metadata values, checks `lang` fallback attribute, and matches common country/language aliases in [`src/channelFilters.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/channelFilters.ts).
+
+### Final Automated Verification (Executed in `/Users/preethishchandray.b/Github/wavedeck`)
+
+- `npm test`: **67/67 passed** (`tests/musicUtils.test.ts`, `tests/parsers.test.ts`, `tests/playbackState.test.ts`, `tests/reviewHelpers.test.cjs`, `tests/storage.test.ts`, `tests/withTimeout.test.ts`).
+- `npx tsc --noEmit`: **passed (0 errors)**.
+- `HOME=/tmp npm run lint`: **passed (0 errors, 0 warnings)**.
+- Physical-device smoke tests (native VLC RTMP/SRT, Chromecast receiver, Android notification controls, Bluetooth/AirPlay routing, SAF picker dialogs) remain hardware-dependent.
+
+---
+
+## Fifteenth & Sixteenth-pass re-audit & complete remediation - 2026-12-02
+
+Two additional full-project audits verified all prior `CODE_REVIEW.md` items against the live codebase, fixed remaining regressions, build/patch hygiene issues, and incomplete earlier fixes (`M9`, `I14`, `RR-5`, `M11`/`V6-M1`), and added regression tests.
+
+### Findings & Complete Resolutions (`V15-*` & `V16-*`)
+
+| ID | Severity | Location | Finding & Complete Resolution |
+|---|---|---|---|
+| `V15-P1` | High | [`patches/react-native-vlc-media-player+1.0.98.patch`](file:///Users/preethishchandray.b/Github/wavedeck/patches/react-native-vlc-media-player+1.0.98.patch) | Regenerated/cleaned the patch from 53,566 lines (4.77 MB, which accidentally included `android/build/intermediates/...` Gradle build artifacts) down to 54 lines covering only `android/build.gradle` and `expo/android/withGradleTasks.js`. Verified with `npx patch-package --reverse && npx patch-package`. Note: when regenerating after a local Gradle build, exclude `android/build/`. |
+| `V15-M1` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioLoad`, `togglePlayback`, `playTrack`) | Paused session restore (`!shouldAutoPlay`) in `onAudioLoad` returned early before setting `playbackRate`, Web ReplayGain volume, and native `AudioContext` EQ/preamp node wiring. Updated `onAudioLoad` to configure speed/volume/EQ while skipping `audioContext.resume()` and `play()`, and updated `resumeActivePlayback` (`togglePlayback` / notification Play / same-track `playTrack`) to resume `audioContext` and re-apply `playbackSpeedRef.current`. |
+| `V15-M2` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioEnded`) | Gapless track handoff omitted `incomingSlotLoadedTrackIdRef.current = null`, did not call `incomingHandle?.seekToTime(0)`, and read React state (`playerVolume`/`playbackSpeed`) instead of `playerVolumeRef.current`/`playbackSpeedRef.current`. Updated all three. |
+| `V15-I1` | Medium | [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx), [`src/storage.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/storage.ts) | `refreshAll` captured `sourcesRef.current` / `guideSourcesRef.current` prior to awaiting the serialized write queues. Added `mergeRefreshedMediaSources` and moved live list reads inside `sourceWriteQueueRef` / `guideWriteQueueRef` `.then(...)` handlers so concurrent additions, deletions, renames, and URL/content edits are preserved. |
+| `V15-M3` | Low/Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`onAudioError`), [`src/playbackState.ts`](file:///Users/preethishchandray.b/Github/wavedeck/src/playbackState.ts) | `onAudioError` jumped back to `remainingQueue[0]` whenever `isRepeatAll` was active after a mid-queue permanent failure. Added `resolveErrorFallbackQueue` using `nextAvailableQueueIndex` to advance forward and wrap only from the end under Repeat-All. |
+| `V15-M4` | Low/Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`AppState` foreground listener) | Foreground AI refresh mutated `tracksRef.current` / `trackSourceIndexRef.current` inside a `setTracks` updater callback and omitted `syncActiveTrackSnapshots`. Computed diffs against `tracksRef.current` inside `withMusicStorageLock`, updated refs outside `setTracks`, and synced active snapshots via `syncActiveTrackSnapshotsRef`. |
+| `V15-M5` | Low | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`importSongs`, `importMusicFolder`) | Added synchronous `isImportingRef` and `importPickerActiveRef` pre/post-picker guards so overlapping triggers cannot start concurrent imports. |
+| `V16-W1` | High | [`webAudioLibrary.ts`](file:///Users/preethishchandray.b/Github/wavedeck/webAudioLibrary.ts) (`M9`) | `runTransaction` overwrote `request.onsuccess` set by `reconcileWebAudioLibrary`, preventing IndexedDB orphan/partial-entry cleanup from ever running. Chained `operation`'s `onsuccess` handler before reading `request.result`, wrapped `reconcileWebAudioLibrary` in `describeIndexedDbError`, and added [`tests/webAudioLibrary.test.ts`](file:///Users/preethishchandray.b/Github/wavedeck/tests/webAudioLibrary.test.ts). |
+| `V16-M1` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`notificationActions.current.play` / `RR-5`) | Extracted shared `resumeActivePlayback` helper so Android notification / lock-screen Play uses the exact same `restorePlayOnLoadRef`, `audioContext.resume()`, `playbackSpeedRef.current`, ReplayGain volume, `playbackPlayingRef`, and notification sync path as `togglePlayback`. |
+| `V16-M2` | Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx) (`keepDuplicateTrack` / `M11` / `V6-M1`) | Cancelled pending crossfade/preload (`cancelPendingCrossfade()`) when merging a duplicate track currently referenced by `incomingTrackRef.current` before deleting its files / revoking blob URLs. |
+| `V16-I1` | Medium | [`IPTVScreen.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) (`refreshAll` / `I14`) | Guarded `lastRefreshedAt` and `setLoadedSources` / `setLoadedGuides` updates on per-store persistence success (`sourcesPersisted` / `guidesPersisted`) so failed storage writes preserve previously persisted cache state in UI and do not suppress subsequent auto-refreshes. |
+| `V16-M3` | Low/Medium | [`App.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/App.tsx), [`src/components/TrackSheets.tsx`](file:///Users/preethishchandray.b/Github/wavedeck/src/components/TrackSheets.tsx) | Aligned sleep-timer expiry slot muting to pause/zero only the inactive slot (`inactiveSlot`), hid `"Add to queue"` on unavailable tracks in `TrackOptionsSheet`, and updated `addTracksToQueue` to report unavailable tracks accurately instead of `"already in the playback queue"`. |
+
+### Final Automated Verification (Executed in `/Users/preethishchandray.b/Github/wavedeck`)
+
+- `npm test`: **71/71 passed** (`tests/musicUtils.test.ts`, `tests/parsers.test.ts`, `tests/playbackState.test.ts`, `tests/reviewHelpers.test.cjs`, `tests/storage.test.ts`, `tests/webAudioLibrary.test.ts`, `tests/withTimeout.test.ts`).
+- `npx tsc --noEmit`: **passed (0 errors)**.
+- `HOME=/tmp npm run lint`: **passed (0 errors, 0 warnings)**.
+- `npx patch-package --reverse && npx patch-package`: **passed (all 3 patches clean; 54 lines in `react-native-vlc-media-player+1.0.98.patch`)**.
+- Physical-device smoke tests (native VLC RTMP/SRT, Chromecast receiver, Android notification controls, Bluetooth/AirPlay routing, SAF picker dialogs) remain hardware-dependent.

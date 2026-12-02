@@ -11,6 +11,19 @@ function isCastableUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim());
 }
 
+function buildCastCandidates(
+  streamUrl: string | null | undefined,
+  streamUrls?: readonly string[] | null,
+): string[] {
+  return [
+    ...new Set(
+      [streamUrl, ...(streamUrls ?? [])].filter(
+        (url): url is string => typeof url === "string" && isCastableUrl(url),
+      ),
+    ),
+  ];
+}
+
 function contentTypeForUrl(url: string): string {
   try {
     const path = new URL(url).pathname.toLowerCase();
@@ -57,10 +70,7 @@ export default function IPTVCastControls({
       mediaStatus.playerState !== "idle" ||
       mediaStatus.idleReason !== "error"
     ) return;
-    const candidates = [...new Set([
-      streamUrl,
-      ...(streamUrls ?? []).filter((url) => url && url !== streamUrl),
-    ].filter((url): url is string => Boolean(url) && isCastableUrl(url)))];
+    const candidates = buildCastCandidates(streamUrl, streamUrls);
     const currentIndex = activeCandidateRef.current;
     if (lastFailedCandidateRef.current === currentIndex) return;
     const failedUrl = candidates[currentIndex];
@@ -133,10 +143,7 @@ export default function IPTVCastControls({
     connectedRef.current = true;
     if (!channelId || !channelName || !streamUrl) return;
 
-    const candidates = [...new Set([
-      streamUrl,
-      ...(streamUrls ?? []).filter((url) => url && url !== streamUrl),
-    ].filter((url): url is string => Boolean(url) && isCastableUrl(url)))];
+    const candidates = buildCastCandidates(streamUrl, streamUrls);
     if (candidates.length === 0) {
       loadedStreamRef.current = null;
       onCastingChangeRef.current(false);
