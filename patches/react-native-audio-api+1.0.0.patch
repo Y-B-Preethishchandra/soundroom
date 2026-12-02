@@ -589,3 +589,183 @@ index 7a7af10..bdb48a0 100644
    );
  }
  
+diff --git a/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotification.kt b/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotification.kt
+index 0000000..1111111 100644
+--- a/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotification.kt
++++ b/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotification.kt
+@@ -55,6 +55,9 @@ class PlaybackNotification(
+     // Must match kDefaultSkipIntervalSeconds on iOS.
+     const val DEFAULT_SKIP_INTERVAL_SECONDS = 15
+     private const val ARTWORK_TARGET_SIZE_PX = 512
++
++    @Volatile
++    internal var isCurrentlyPlaying: Boolean = false
+   }
+ 
+   private var skipIntervalSeconds: Int = DEFAULT_SKIP_INTERVAL_SECONDS
+@@ -213,6 +216,7 @@ class PlaybackNotification(
+ 
+     controls = 0
+     isPlaying = false
++    isCurrentlyPlaying = false
+     artwork = null
+   }
+ 
+@@ -275,11 +279,18 @@ class PlaybackNotification(
+ 
+     if (info.hasKey("artwork")) {
+       val artworkUri = resolveArtworkUri(info)
+-      if (artworkUri != null && artworkUri != displayedArtworkUri) {
++      if (artworkUri == null) {
++        artworkGeneration++
++        artworkRequest?.cancel()
++        artworkRequest = null
++        displayedArtworkUri = null
++        artwork = null
++        notificationBuilder?.setLargeIcon(null as Bitmap?)
++      } else if (artworkUri != displayedArtworkUri) {
+         artworkRequest?.cancel()
+         displayedArtworkUri = artworkUri
+ 
+         val generation = ++artworkGeneration
+         artworkRequest =
+           artworkLoader.load(artworkUri, ARTWORK_TARGET_SIZE_PX) { bitmap ->
+             onArtworkLoaded(generation, bitmap)
+@@ -377,9 +388,10 @@ class PlaybackNotification(
+       }
+ 
+     updatePlaybackActionState()
++    updatePlaybackState(playbackStateVal)
+     updateNotificationsActions()
+   }
+ 
+   private fun updatePlaybackActionState() {
+     val builder = PlaybackStateCompat.Builder()
+     builder.setActions(controls)
+@@ -413,10 +425,17 @@ class PlaybackNotification(
+   private fun updatePlaybackState(playbackStateCode: Int) {
+     isPlaying = playbackStateCode == PlaybackStateCompat.STATE_PLAYING
++    isCurrentlyPlaying = isPlaying
+ 
+-    pb.setState(playbackStateCode, elapsedTime, speed)
++    val effectiveSpeed =
++      if (isPlaying) {
++        if (speed == 0F) 1F else speed
++      } else {
++        0F
++      }
++    pb.setState(playbackStateCode, elapsedTime, effectiveSpeed)
+     state = pb.build()
+     mediaSession?.setPlaybackState(state)
+ 
+     notificationBuilder?.setOngoing(isPlaying)
+   }
+ 
+diff --git a/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotificationReceiver.kt b/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotificationReceiver.kt
+index 0000000..1111111 100644
+--- a/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotificationReceiver.kt
++++ b/node_modules/react-native-audio-api/android/src/main/java/com/swmansion/audioapi/system/notification/PlaybackNotificationReceiver.kt
+@@ -2,8 +2,10 @@ package com.swmansion.audioapi.system.notification
+ 
+ import android.content.BroadcastReceiver
+ import android.content.Context
+ import android.content.Intent
++import android.os.Build
++import android.view.KeyEvent
+ import com.swmansion.audioapi.AudioAPIModule
+ import com.swmansion.audioapi.system.AudioEvent
+ 
+ /**
+@@ -28,7 +30,69 @@ class PlaybackNotificationReceiver : BroadcastReceiver() {
+     intent: Intent?,
+   ) {
+     when (intent?.action) {
++      PlaybackNotification.MEDIA_BUTTON -> {
++        val keyEvent =
++          if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
++            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
++          } else {
++            @Suppress("DEPRECATION")
++            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
++          }
++        if (keyEvent?.action == KeyEvent.ACTION_DOWN) {
++          when (keyEvent.keyCode) {
++            KeyEvent.KEYCODE_MEDIA_PLAY -> {
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                AudioEvent.PLAYBACK_NOTIFICATION_PLAY.ordinal,
++                mapOf(),
++              )
++            }
++
++            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                AudioEvent.PLAYBACK_NOTIFICATION_PAUSE.ordinal,
++                mapOf(),
++              )
++            }
++
++            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
++            KeyEvent.KEYCODE_HEADSETHOOK -> {
++              val toggleEvent =
++                if (PlaybackNotification.isCurrentlyPlaying) {
++                  AudioEvent.PLAYBACK_NOTIFICATION_PAUSE
++                } else {
++                  AudioEvent.PLAYBACK_NOTIFICATION_PLAY
++                }
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                toggleEvent.ordinal,
++                mapOf(),
++              )
++            }
++
++            KeyEvent.KEYCODE_MEDIA_STOP -> {
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                AudioEvent.PLAYBACK_NOTIFICATION_STOP.ordinal,
++                mapOf(),
++              )
++            }
++
++            KeyEvent.KEYCODE_MEDIA_NEXT -> {
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                AudioEvent.PLAYBACK_NOTIFICATION_NEXT_TRACK.ordinal,
++                mapOf(),
++              )
++            }
++
++            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
++              audioAPIModule?.invokeHandlerWithEventNameAndEventBody(
++                AudioEvent.PLAYBACK_NOTIFICATION_PREVIOUS_TRACK.ordinal,
++                mapOf(),
++              )
++            }
++          }
++        }
++      }
++
+       ACTION_NOTIFICATION_DISMISSED -> {
+         audioAPIModule?.invokeHandlerWithEventNameAndEventBody(AudioEvent.PLAYBACK_NOTIFICATION_DISMISSED.ordinal, mapOf())
+       }
+ 
+diff --git a/node_modules/react-native-audio-api/ios/audioapi/ios/system/notification/PlaybackNotification.mm b/node_modules/react-native-audio-api/ios/audioapi/ios/system/notification/PlaybackNotification.mm
+index 0000000..1111111 100644
+--- a/node_modules/react-native-audio-api/ios/audioapi/ios/system/notification/PlaybackNotification.mm
++++ b/node_modules/react-native-audio-api/ios/audioapi/ios/system/notification/PlaybackNotification.mm
+@@ -280,10 +280,17 @@ - (void)updateMetadataFromOptions:(NSDictionary *)options
+ 
+   if (options[@"artwork"] != nullptr) {
+     NSURL *artworkURL = [self resolveArtworkURL:options[@"artwork"]];
+-    // An unresolvable value leaves the displayed artwork alone, like an omitted key would.
++    // An unresolvable value leaves the displayed artwork alone, unless explicitly cleared with "".
+     if (artworkURL != nil) {
+       [self requestArtworkForURL:artworkURL];
++    } else if ([options[@"artwork"] isKindOfClass:[NSString class]] &&
++               [(NSString *)options[@"artwork"] length] == 0) {
++      _artworkGeneration++;
++      [_artworkRequest cancel];
++      _artworkRequest = nil;
++      _displayedArtworkURL = nil;
++      _artwork = nil;
+     }
+   }
+ }
+ 

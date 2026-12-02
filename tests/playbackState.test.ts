@@ -3,11 +3,13 @@ import test from 'node:test';
 
 import {
   PLAYBACK_SESSION_VERSION,
+  buildPlaybackNotificationPayload,
   clampRestoredPosition,
   computeCrossfadeStepVolumes,
   computeEffectiveTrackVolume,
   nextAvailableQueueIndex,
   resolveErrorFallbackQueue,
+  resolveNotificationNavigationFlags,
   resolveSessionRestore,
   shouldDeferZeroStatusDuringRestore,
 } from '../src/playbackState';
@@ -149,4 +151,70 @@ test('error fallback advances forward under Repeat-All instead of jumping back t
 
   const repeatOne = resolveErrorFallbackQueue(queue, 't2', true, true);
   assert.equal(repeatOne.nextTrack, undefined);
+});
+
+test('notification helpers compute queue bounds and normalized metadata payloads', () => {
+  const queue = [makeTrack('t1'), makeTrack('t2', { unavailable: true }), makeTrack('t3')];
+
+  assert.deepEqual(resolveNotificationNavigationFlags(queue, 't1', false), {
+    hasNext: true,
+    hasPrevious: false,
+  });
+  assert.deepEqual(resolveNotificationNavigationFlags(queue, 't3', false), {
+    hasNext: false,
+    hasPrevious: true,
+  });
+  assert.deepEqual(resolveNotificationNavigationFlags(queue, 't3', true), {
+    hasNext: true,
+    hasPrevious: true,
+  });
+  assert.deepEqual(resolveNotificationNavigationFlags([makeTrack('solo')], 'solo', false), {
+    hasNext: false,
+    hasPrevious: false,
+  });
+
+  assert.deepEqual(
+    buildPlaybackNotificationPayload({
+      title: 'Track 1',
+      artist: 'Artist 1',
+      album: ' Album ',
+      artworkUri: 'file:///cover.jpg',
+      duration: 180,
+      elapsedTime: 240,
+      speed: 1.25,
+      state: 'playing',
+    }),
+    {
+      title: 'Track 1',
+      artist: 'Artist 1',
+      album: 'Album',
+      artwork: 'file:///cover.jpg',
+      duration: 180,
+      elapsedTime: 180,
+      speed: 1.25,
+      state: 'playing',
+      skipInterval: 15,
+    },
+  );
+  assert.deepEqual(
+    buildPlaybackNotificationPayload({
+      title: 'Track 2',
+      artist: 'Artist 2',
+      duration: -5,
+      elapsedTime: -10,
+      speed: 0,
+      state: 'paused',
+    }),
+    {
+      title: 'Track 2',
+      artist: 'Artist 2',
+      album: '',
+      artwork: '',
+      duration: 0,
+      elapsedTime: 0,
+      speed: 1,
+      state: 'paused',
+      skipInterval: 15,
+    },
+  );
 });

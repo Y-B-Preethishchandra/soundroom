@@ -199,3 +199,58 @@ export function resolveErrorFallbackQueue<T extends Pick<Track, 'id' | 'unavaila
     : undefined;
   return { remainingQueue, nextTrack };
 }
+
+export type PlaybackNotificationPayloadInput = {
+  title: string;
+  artist: string;
+  album?: string;
+  artworkUri?: string;
+  duration: number;
+  elapsedTime: number;
+  speed: number;
+  state: 'playing' | 'paused';
+  skipInterval?: number;
+};
+
+/**
+ * Determines whether notification previous/next controls can advance in the queue.
+ */
+export function resolveNotificationNavigationFlags(
+  queue: readonly Pick<Track, 'id' | 'unavailable'>[],
+  currentTrackId: string | null | undefined,
+  isRepeatAll: boolean,
+): { hasNext: boolean; hasPrevious: boolean } {
+  return {
+    hasNext: nextAvailableQueueIndex(queue, currentTrackId, 1, isRepeatAll) >= 0,
+    hasPrevious: nextAvailableQueueIndex(queue, currentTrackId, -1, isRepeatAll) >= 0,
+  };
+}
+
+/**
+ * Normalizes playback metadata, timing, speed, and artwork fields for native
+ * lock-screen and notification transport controls.
+ */
+export function buildPlaybackNotificationPayload(
+  input: PlaybackNotificationPayloadInput,
+) {
+  const duration =
+    Number.isFinite(input.duration) && input.duration > 0 ? input.duration : 0;
+  const rawElapsed =
+    Number.isFinite(input.elapsedTime) && input.elapsedTime >= 0
+      ? input.elapsedTime
+      : 0;
+  const elapsedTime = duration > 0 ? Math.min(rawElapsed, duration) : rawElapsed;
+  const speed =
+    Number.isFinite(input.speed) && input.speed > 0 ? input.speed : 1;
+  return {
+    title: input.title,
+    artist: input.artist,
+    album: input.album?.trim() ?? '',
+    artwork: input.artworkUri?.trim() ?? '',
+    duration,
+    elapsedTime,
+    speed,
+    state: input.state,
+    skipInterval: input.skipInterval ?? 15,
+  };
+}

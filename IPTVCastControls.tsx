@@ -6,6 +6,7 @@ export type IPTVCastControlsProps = {
   tintColor: string;
   onCastingChange: (casting: boolean) => void;
   onError: (message: string) => void;
+  stopRef?: { current: (() => void) | null };
 };
 
 export default function IPTVCastControls(

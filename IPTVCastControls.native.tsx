@@ -4,7 +4,7 @@ import {
   useMediaStatus,
   useRemoteMediaClient,
 } from "react-native-google-cast";
-import { useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef } from "react";
 import type { IPTVCastControlsProps } from "./IPTVCastControls";
 
 function isCastableUrl(url: string): boolean {
@@ -44,11 +44,13 @@ export default function IPTVCastControls({
   tintColor,
   onCastingChange,
   onError,
+  stopRef,
 }: IPTVCastControlsProps) {
   const client = useRemoteMediaClient();
   const clientRef = useRef(client);
   const channelIdRef = useRef(channelId);
   const connectedRef = useRef(false);
+  const confirmedCastingRef = useRef(false);
   const previousClientRef = useRef(client);
   const loadedStreamRef = useRef<string | null>(null);
   const activeCandidateRef = useRef(0);
@@ -56,6 +58,46 @@ export default function IPTVCastControls({
   const onCastingChangeRef = useRef(onCastingChange);
   const onErrorRef = useRef(onError);
   const mediaStatus = useMediaStatus();
+
+  const setCastingState = useCallback((casting: boolean) => {
+    confirmedCastingRef.current = casting;
+    onCastingChangeRef.current(casting);
+  }, []);
+
+  const stopCastingSession = useCallback(() => {
+    const activeClient = clientRef.current;
+    const hadCast = confirmedCastingRef.current || Boolean(loadedStreamRef.current);
+    loadedStreamRef.current = null;
+    if (activeClient && hadCast) {
+      void activeClient.stop().catch(() => undefined);
+    }
+    setCastingState(false);
+  }, [setCastingState]);
+
+  useEffect(() => {
+    if (!stopRef) return;
+    stopRef.current = stopCastingSession;
+    return () => {
+      if (stopRef.current === stopCastingSession) {
+        stopRef.current = null;
+      }
+    };
+  }, [stopCastingSession, stopRef]);
+
+  useEffect(
+    () => () => {
+      if (confirmedCastingRef.current) {
+        const activeClient = clientRef.current;
+        loadedStreamRef.current = null;
+        confirmedCastingRef.current = false;
+        if (activeClient) {
+          void activeClient.stop().catch(() => undefined);
+        }
+        onCastingChangeRef.current(false);
+      }
+    },
+    [],
+  );
 
   useEffect(() => {
     clientRef.current = client;
@@ -65,17 +107,20 @@ export default function IPTVCastControls({
   }, [channelId, client, onCastingChange, onError]);
 
   useEffect(() => {
-    if (
-      !mediaStatus ||
-      mediaStatus.playerState !== "idle" ||
-      mediaStatus.idleReason !== "error"
-    ) return;
+    if (!mediaStatus || mediaStatus.playerState !== "idle") return;
     const candidates = buildCastCandidates(streamUrl, streamUrls);
     const currentIndex = activeCandidateRef.current;
-    if (lastFailedCandidateRef.current === currentIndex) return;
-    const failedUrl = candidates[currentIndex];
+    const activeUrl = candidates[currentIndex];
     const reportedUrl = mediaStatus.mediaInfo?.contentUrl;
-    if (reportedUrl && failedUrl && reportedUrl !== failedUrl) return;
+    if (reportedUrl && activeUrl && reportedUrl !== activeUrl) return;
+    if (mediaStatus.idleReason !== "error") {
+      if (confirmedCastingRef.current) {
+        loadedStreamRef.current = null;
+        setCastingState(false);
+      }
+      return;
+    }
+    if (lastFailedCandidateRef.current === currentIndex) return;
     lastFailedCandidateRef.current = currentIndex;
     const activeClient = client;
     const targetChannelId = channelId;
@@ -88,7 +133,7 @@ export default function IPTVCastControls({
       ) return;
       if (nextIndex >= candidates.length) {
         loadedStreamRef.current = null;
-        onCastingChangeRef.current(false);
+        setCastingState(false);
         onErrorRef.current("The Chromecast receiver could not play this stream.");
         return;
       }
@@ -112,7 +157,7 @@ export default function IPTVCastControls({
           return;
         }
         loadedStreamRef.current = null;
-        onCastingChangeRef.current(false);
+        setCastingState(false);
         onErrorRef.current(
           error instanceof Error
             ? `Could not start Chromecast playback: ${error.message}`
@@ -122,7 +167,7 @@ export default function IPTVCastControls({
     };
 
     tryNextRuntimeCandidate(currentIndex + 1);
-  }, [channelId, channelName, client, mediaStatus, streamUrl, streamUrls]);
+  }, [channelId, channelName, client, mediaStatus, setCastingState, streamUrl, streamUrls]);
 
   useEffect(() => {
     let cancelled = false;
@@ -130,7 +175,7 @@ export default function IPTVCastControls({
       if (connectedRef.current) {
         connectedRef.current = false;
         loadedStreamRef.current = null;
-        onCastingChangeRef.current(false);
+        setCastingState(false);
       }
       previousClientRef.current = null;
       return;
@@ -141,12 +186,19 @@ export default function IPTVCastControls({
       previousClientRef.current = client;
     }
     connectedRef.current = true;
-    if (!channelId || !channelName || !streamUrl) return;
+    if (!channelId || !channelName || !streamUrl) {
+      if (loadedStreamRef.current || confirmedCastingRef.current) {
+        loadedStreamRef.current = null;
+        void client.stop().catch(() => undefined);
+        setCastingState(false);
+      }
+      return;
+    }
 
     const candidates = buildCastCandidates(streamUrl, streamUrls);
     if (candidates.length === 0) {
       loadedStreamRef.current = null;
-      onCastingChangeRef.current(false);
+      setCastingState(false);
       onErrorRef.current("Chromecast supports HTTP and HTTPS streams only.");
       return;
     }
@@ -160,7 +212,7 @@ export default function IPTVCastControls({
       if (cancelled || index >= candidates.length) {
         if (!cancelled) {
           loadedStreamRef.current = null;
-          onCastingChangeRef.current(false);
+          setCastingState(false);
           onErrorRef.current("Could not start Chromecast playback with the primary or fallback streams.");
         }
         return;
@@ -178,7 +230,7 @@ export default function IPTVCastControls({
       }).then(() => {
         if (!cancelled) {
           loadedStreamRef.current = streamKey;
-          onCastingChangeRef.current(true);
+          setCastingState(true);
         }
       }).catch((error: unknown) => {
         if (cancelled) return;
@@ -187,7 +239,7 @@ export default function IPTVCastControls({
           loadCandidate(index + 1);
           return;
         }
-        onCastingChangeRef.current(false);
+        setCastingState(false);
         onErrorRef.current(
           error instanceof Error
             ? `Could not start Chromecast playback: ${error.message}`
@@ -199,7 +251,7 @@ export default function IPTVCastControls({
     return () => {
       cancelled = true;
     };
-  }, [channelId, channelName, client, streamUrl, streamUrls]);
+  }, [channelId, channelName, client, setCastingState, streamUrl, streamUrls]);
 
   return (
     <CastButton

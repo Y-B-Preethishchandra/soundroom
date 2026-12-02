@@ -373,6 +373,7 @@ export default function IPTVScreen({
   const [recoveryMessage, setRecoveryMessage] = useState("");
   const [isRetrying, setIsRetrying] = useState(false);
   const [isCasting, setIsCasting] = useState(false);
+  const stopCastRef = useRef<(() => void) | null>(null);
   const [playbackOverride, setPlaybackOverride] = useState<
     {
       channelId: string;
@@ -713,7 +714,7 @@ export default function IPTVScreen({
   }, [guideMatchResolution, loadedGuides, selectedChannel]);
 
   const player = useVideoPlayer(null, (videoPlayer) => {
-    videoPlayer.staysActiveInBackground = true;
+    videoPlayer.staysActiveInBackground = false;
   });
   const { status, error: playbackError } = useEvent(player, "statusChange", {
     status: player.status,
@@ -759,6 +760,17 @@ export default function IPTVScreen({
   const nativeDesiredPlayingRef = useRef(true);
   const systemPausedNativeRef = useRef(false);
   const refreshGenerationRef = useRef(0);
+
+  useEffect(() => {
+    player.staysActiveInBackground = Boolean(
+      active &&
+        selectedChannel &&
+        !selectedChannel.streamError &&
+        !isCasting &&
+        !isUsingVlc &&
+        isPlaying,
+    );
+  }, [active, isCasting, isPlaying, isUsingVlc, player, selectedChannel]);
 
   useEffect(() => {
     if (nativeIsPlaying) {
@@ -863,7 +875,10 @@ export default function IPTVScreen({
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = null;
       systemPausedNativeRef.current = true;
+      nativeDesiredPlayingRef.current = false;
+      player.staysActiveInBackground = false;
       player.pause();
+      player.replace(null);
       return cleanup;
     }
 
@@ -871,7 +886,10 @@ export default function IPTVScreen({
       activeStreamUrlRef.current = null;
       loadedSourceKeyRef.current = selectedSourceKey;
       systemPausedNativeRef.current = true;
+      nativeDesiredPlayingRef.current = false;
+      player.staysActiveInBackground = false;
       player.pause();
+      player.replace(null);
       setPlaybackOverride(null);
       vlcDesiredPlayingRef.current = false;
       setVlcIsPlaying(false);
@@ -1246,6 +1264,38 @@ export default function IPTVScreen({
     player.play();
   };
 
+  const stopPlayback = useCallback(() => {
+    if (retryTimerRef.current) clearTimeout(retryTimerRef.current);
+    retryTimerRef.current = null;
+    if (nativeLoadingTimerRef.current) clearTimeout(nativeLoadingTimerRef.current);
+    nativeLoadingTimerRef.current = null;
+    retryAttemptRef.current = 0;
+    streamIndexRef.current = 0;
+    qualityLimitIndexRef.current = 0;
+    sourceLoadingRef.current = false;
+    activeStreamUrlRef.current = null;
+    loadedSourceKeyRef.current = null;
+    systemPausedNativeRef.current = true;
+    nativeDesiredPlayingRef.current = false;
+    vlcDesiredPlayingRef.current = false;
+    stopCastRef.current?.();
+    setIsCasting(false);
+    player.staysActiveInBackground = false;
+    player.pause();
+    player.replace(null);
+    setPlaybackOverride(null);
+    setVlcIsPlaying(false);
+    setVlcIsLoading(false);
+    setVlcError("");
+    setVlcAudioTracks([]);
+    setVlcAudioTrackId(undefined);
+    setIsRetrying(false);
+    setRecoveryMessage("");
+    setPlayerMenu(null);
+    selectChannel(null);
+    setNotice("IPTV playback stopped.");
+  }, [player, selectChannel]);
+
   const canSeek = Boolean(
     selectedChannel &&
       !isUsingVlc &&
@@ -1265,6 +1315,13 @@ export default function IPTVScreen({
   const onCastError = useCallback((message: string) => {
     setError(message);
   }, []);
+
+  useEffect(() => {
+    if (isCasting && (!selectedChannel || selectedChannel.streamError || isUsingVlc)) {
+      stopCastRef.current?.();
+      setIsCasting(false);
+    }
+  }, [isCasting, isUsingVlc, selectedChannel]);
   const onVlcError = useCallback((message: string) => {
     if (!selectedChannel) {
       setVlcError(message);
@@ -1986,6 +2043,8 @@ export default function IPTVScreen({
   useEffect(() => {
     if (sleepTimerPauseVersion === prevSleepPauseVersionRef.current) return;
     prevSleepPauseVersionRef.current = sleepTimerPauseVersion;
+    stopCastRef.current?.();
+    setIsCasting(false);
     vlcDesiredPlayingRef.current = false;
     setVlcIsPlaying(false);
     nativeDesiredPlayingRef.current = false;
@@ -2505,9 +2564,14 @@ export default function IPTVScreen({
                           nativeControls
                           fullscreenOptions={{ enable: true }}
                           allowsPictureInPicture={Platform.OS !== "web" &&
-                            !isCasting}
+                            active &&
+                            !isCasting &&
+                            isPlaying}
                           startsPictureInPictureAutomatically={
-                            Platform.OS !== "web" && !isCasting
+                            Platform.OS !== "web" &&
+                            active &&
+                            !isCasting &&
+                            isPlaying
                           }
                         />
                       )
@@ -2619,6 +2683,7 @@ export default function IPTVScreen({
                                 tintColor={colors.ink}
                                 onCastingChange={onCastingChange}
                                 onError={onCastError}
+                                stopRef={stopCastRef}
                               />
                               <Text style={styles.destinationOptionLabel}>
                                 Chromecast
@@ -2683,6 +2748,17 @@ export default function IPTVScreen({
                         <Text style={styles.primaryControlText}>
                           {isPlaying ? "Ⅱ" : "▶"}
                         </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Stop playback"
+                        onPress={stopPlayback}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>■ Stop</Text>
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"

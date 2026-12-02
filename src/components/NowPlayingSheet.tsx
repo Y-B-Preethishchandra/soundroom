@@ -106,6 +106,7 @@ export function NowPlayingSheet({
   onNextLongPress,
   onPressOut,
   onTogglePlayback,
+  onStopPlayback,
   onRepeatChange,
   onToggleFavorite,
   abLoop,
@@ -154,6 +155,7 @@ export function NowPlayingSheet({
   onNextLongPress: () => void;
   onPressOut: () => void;
   onTogglePlayback: () => void;
+  onStopPlayback?: () => void;
   onRepeatChange: () => void;
   onToggleFavorite?: () => void;
   abLoop?: { a: number | null; b: number | null; active: boolean };
@@ -705,6 +707,26 @@ export function NowPlayingSheet({
             </Pressable>
           </GlassSurface>
 
+          {onStopPlayback && (
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="Stop playback"
+              accessibilityHint="Stops playback and dismisses playback notifications."
+              onPress={onStopPlayback}
+              style={[
+                extraStyles.stopButton,
+                {
+                  backgroundColor: palette.controlSurface,
+                  borderColor: palette.controlBorder,
+                },
+              ]}
+            >
+              <Text style={[extraStyles.stopButtonText, { color: palette.primaryText }]}>
+                ■ Stop playback
+              </Text>
+            </Pressable>
+          )}
+
           <View style={styles.playerFooter}>
             <Text style={styles.localFileGlyph}>▣</Text>
             <Text style={styles.localFileText}>PLAYING FROM THIS DEVICE</Text>
@@ -726,6 +748,20 @@ const extraStyles = StyleSheet.create({
     borderRadius: 12,
     borderWidth: 1,
     marginBottom: 10,
+  },
+  stopButton: {
+    marginTop: 12,
+    paddingHorizontal: 18,
+    paddingVertical: 9,
+    borderRadius: 999,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stopButtonText: {
+    fontSize: 12,
+    fontWeight: '700',
+    letterSpacing: 0.4,
   },
   bookmarkInput: {
     flex: 1,

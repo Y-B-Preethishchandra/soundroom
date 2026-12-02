@@ -120,9 +120,11 @@ import {
 } from './src/musicUtils';
 import {
   PLAYBACK_SESSION_VERSION,
+  buildPlaybackNotificationPayload,
   computeEffectiveTrackVolume,
   nextAvailableQueueIndex,
   resolveErrorFallbackQueue,
+  resolveNotificationNavigationFlags,
   resolveSessionRestore,
   shouldDeferZeroStatusDuringRestore,
 } from './src/playbackState';
@@ -645,6 +647,14 @@ function MusicPlayer() {
   const metadataQueueRef = useRef<{ track: Track; metadataFile: File | Blob }[]>([]);
   const metadataWorkerRunningRef = useRef(false);
   const notificationPermissionRequested = useRef(false);
+  const notificationQueueRef = useRef(Promise.resolve());
+  const notificationGenerationRef = useRef(0);
+  const notificationActiveRef = useRef(false);
+  const notificationControlsStateRef = useRef<{
+    initialized: boolean;
+    hasNext: boolean;
+    hasPrevious: boolean;
+  }>({ initialized: false, hasNext: false, hasPrevious: false });
   const lastRecordedPlayTrackRef = useRef<string | null>(null);
   const listeningTrackRef = useRef<string | null>(null);
   const lastListeningPositionRef = useRef(0);
@@ -660,7 +670,10 @@ function MusicPlayer() {
     next: () => {},
     previous: () => {},
     seek: (_seconds: number) => {},
+    skipForward: (_seconds: number) => {},
+    skipBackward: (_seconds: number) => {},
     stop: () => {},
+    dismiss: () => {},
   });
 
   useEffect(() => {
@@ -757,6 +770,11 @@ function MusicPlayer() {
   useEffect(() => {
     playerVolumeRef.current = playerVolume;
   }, [playerVolume]);
+
+  const isRepeatAllRef = useRef(false);
+  useEffect(() => {
+    isRepeatAllRef.current = isRepeatAll;
+  }, [isRepeatAll]);
 
   useEffect(() => {
     playbackSpeedRef.current = playbackSpeed;
@@ -1063,6 +1081,191 @@ function MusicPlayer() {
     setIncomingTrack(null);
   }, []);
 
+  const ensureNotificationPermission = useCallback(async () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      const existingPermission = await AudioManager.checkNotificationPermissions();
+      if (existingPermission === 'Granted') {
+        notificationPermissionRequested.current = false;
+        return;
+      }
+      if (notificationPermissionRequested.current) return;
+      notificationPermissionRequested.current = true;
+      const permission = await AudioManager.requestNotificationPermissions();
+      if (permission !== 'Granted') {
+        setNotice('Allow notifications to use Android background playback controls.');
+      }
+    } catch (error) {
+      setNotice(`Could not request playback notifications: ${errorMessage(error)}`);
+    }
+  }, [setNotice]);
+
+  const hideNotification = useCallback(
+    ({ reportError = false }: { reportError?: boolean } = {}) => {
+      notificationGenerationRef.current += 1;
+      notificationActiveRef.current = false;
+      notificationControlsStateRef.current = {
+        initialized: false,
+        hasNext: false,
+        hasPrevious: false,
+      };
+      if (
+        Platform.OS === 'web' &&
+        typeof navigator !== 'undefined' &&
+        'mediaSession' in navigator
+      ) {
+        navigator.mediaSession.metadata = null;
+        navigator.mediaSession.playbackState = 'none';
+      }
+      const nextOperation = notificationQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          await PlaybackNotificationManager.hide();
+        })
+        .catch((error: unknown) => {
+          if (reportError) {
+            setNotice(`Could not close playback controls: ${errorMessage(error)}`);
+          }
+        });
+      notificationQueueRef.current = nextOperation;
+    },
+    [setNotice],
+  );
+
+  const updateNotification = useCallback(
+    (
+      state: 'playing' | 'paused',
+      elapsedTime = playbackCurrentTimeRef.current,
+      trackOverride?: Track | null,
+      durationOverride?: number,
+    ) => {
+      const targetTrack =
+        trackOverride !== undefined ? trackOverride : currentTrackRef.current;
+      if (!targetTrack) return;
+      const resolvedDuration =
+        durationOverride !== undefined
+          ? durationOverride
+          : playbackDurationRef.current > 0
+            ? playbackDurationRef.current
+            : targetTrack.duration ?? 0;
+      const payload = buildPlaybackNotificationPayload({
+        title: targetTrack.title,
+        artist: targetTrack.artist,
+        album: targetTrack.album,
+        artworkUri:
+          Platform.OS === 'web' ? undefined : getTrackArtworkUri(targetTrack),
+        duration: resolvedDuration,
+        elapsedTime,
+        speed: playbackSpeedRef.current,
+        state,
+        skipInterval: 15,
+      });
+      const { hasNext, hasPrevious } = resolveNotificationNavigationFlags(
+        playbackQueueRef.current,
+        targetTrack.id,
+        isRepeatAllRef.current,
+      );
+
+      if (
+        Platform.OS === 'web' &&
+        typeof navigator !== 'undefined' &&
+        'mediaSession' in navigator
+      ) {
+        const webArt = getTrackArtworkUri(targetTrack);
+        if (typeof MediaMetadata !== 'undefined') {
+          navigator.mediaSession.metadata = new MediaMetadata({
+            title: payload.title,
+            artist: payload.artist,
+            album: payload.album,
+            ...(webArt ? { artwork: [{ src: webArt }] } : {}),
+          });
+        }
+        navigator.mediaSession.playbackState = state;
+        try {
+          if (
+            typeof navigator.mediaSession.setPositionState === 'function' &&
+            payload.duration > 0
+          ) {
+            navigator.mediaSession.setPositionState({
+              duration: payload.duration,
+              playbackRate: state === 'playing' ? payload.speed : 0,
+              position: payload.elapsedTime,
+            });
+          }
+        } catch {
+          // Browsers reject position updates before media metadata settles.
+        }
+        notificationActiveRef.current = true;
+        notificationControlsStateRef.current = {
+          initialized: true,
+          hasNext,
+          hasPrevious,
+        };
+        return;
+      }
+
+      const showGeneration = ++notificationGenerationRef.current;
+      notificationActiveRef.current = true;
+      const nextOperation = notificationQueueRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (showGeneration !== notificationGenerationRef.current) return;
+          await ensureNotificationPermission();
+          if (showGeneration !== notificationGenerationRef.current) return;
+          await PlaybackNotificationManager.show(payload);
+          if (showGeneration !== notificationGenerationRef.current) return;
+          const prevControls = notificationControlsStateRef.current;
+          if (!prevControls.initialized) {
+            await PlaybackNotificationManager.enableControl('play', true);
+            await PlaybackNotificationManager.enableControl('pause', true);
+            await PlaybackNotificationManager.enableControl('stop', true);
+            await PlaybackNotificationManager.enableControl('seekTo', true);
+            await PlaybackNotificationManager.enableControl('skipForward', false);
+            await PlaybackNotificationManager.enableControl('skipBackward', false);
+            await PlaybackNotificationManager.enableControl('nextTrack', hasNext);
+            await PlaybackNotificationManager.enableControl('previousTrack', hasPrevious);
+            if (showGeneration === notificationGenerationRef.current) {
+              notificationControlsStateRef.current = {
+                initialized: true,
+                hasNext,
+                hasPrevious,
+              };
+            }
+          } else if (
+            prevControls.hasNext !== hasNext ||
+            prevControls.hasPrevious !== hasPrevious
+          ) {
+            if (prevControls.hasNext !== hasNext) {
+              await PlaybackNotificationManager.enableControl('nextTrack', hasNext);
+            }
+            if (prevControls.hasPrevious !== hasPrevious) {
+              await PlaybackNotificationManager.enableControl('previousTrack', hasPrevious);
+            }
+            if (showGeneration === notificationGenerationRef.current) {
+              notificationControlsStateRef.current = {
+                initialized: true,
+                hasNext,
+                hasPrevious,
+              };
+            }
+          }
+        })
+        .catch((error: unknown) => {
+          if (showGeneration === notificationGenerationRef.current) {
+            notificationActiveRef.current = false;
+            notificationControlsStateRef.current = {
+              initialized: false,
+              hasNext: false,
+              hasPrevious: false,
+            };
+          }
+          setNotice(`Could not update playback controls: ${errorMessage(error)}`);
+        });
+      notificationQueueRef.current = nextOperation;
+    },
+    [ensureNotificationPermission, setNotice],
+  );
+
   const persistImportedTracks = useCallback(
     (importedTracks: Track[]) =>
       updateLibrary((currentTracks) => {
@@ -1343,12 +1546,23 @@ function MusicPlayer() {
       'interruption',
       (event) => {
         if (event.type === 'began') {
-          interruptedPlaybackRef.current = playback.playing;
-          if (playback.playing) audioRef.current?.pause();
-          setNotice('Playback paused for an audio interruption.');
-        } else if (event.type === 'ended' && event.shouldResume && interruptedPlaybackRef.current) {
+          const wasPlaying =
+            Boolean(currentTrackRef.current) &&
+            (playbackPlayingRef.current || restorePlayOnLoadRef.current);
+          interruptedPlaybackRef.current = wasPlaying;
+          if (wasPlaying) {
+            notificationActions.current.pause();
+            setNotice('Playback paused for an audio interruption.');
+          }
+        } else if (
+          event.type === 'ended' &&
+          event.shouldResume &&
+          interruptedPlaybackRef.current
+        ) {
           interruptedPlaybackRef.current = false;
-          audioRef.current?.play();
+          if (currentTrackRef.current) {
+            notificationActions.current.play();
+          }
         }
       },
     );
@@ -1357,7 +1571,7 @@ function MusicPlayer() {
       interruptionSubscription.remove();
       AudioManager.observeAudioInterruptions(false);
     };
-  }, [playback.playing]);
+  }, []);
 
   useEffect(() => {
     void AsyncStorage.setItem(
@@ -1480,14 +1694,14 @@ function MusicPlayer() {
       setSleepTimerMinutes(0);
       setSleepTimerRemainingMinutes(0);
       void AsyncStorage.removeItem(SLEEP_TIMER_KEY).catch(() => undefined);
-      void PlaybackNotificationManager.hide().catch(() => undefined);
+      hideNotification({ reportError: true });
       setNotice('Sleep timer stopped playback.');
     }, Math.max(0, sleepTimerEndsAt - Date.now()));
     return () => {
       clearInterval(remainingTimer);
       clearTimeout(timeout);
     };
-  }, [cancelPendingCrossfade, flushPendingListeningSeconds, sleepTimerEndsAt]);
+  }, [cancelPendingCrossfade, flushPendingListeningSeconds, hideNotification, sleepTimerEndsAt]);
 
   useEffect(() => {
     let active = true;
@@ -2201,43 +2415,41 @@ function MusicPlayer() {
     [audioContext],
   );
 
-  const updateNotification = useCallback(
-    (
-      state: 'playing' | 'paused',
-      elapsedTime = playbackCurrentTimeRef.current,
-      trackOverride?: Track | null,
-      durationOverride?: number,
-    ) => {
-      const targetTrack =
-        trackOverride !== undefined ? trackOverride : currentTrackRef.current;
-      if (!targetTrack) return;
-      const resolvedDuration =
-        durationOverride !== undefined
-          ? durationOverride
-          : playbackDurationRef.current > 0
-            ? playbackDurationRef.current
-            : targetTrack.duration ?? 0;
-      void PlaybackNotificationManager.show({
-        title: targetTrack.title,
-        artist: targetTrack.artist,
-        duration: resolvedDuration,
-        elapsedTime,
-        state,
-        skipInterval: 15,
-      }).catch((error: unknown) => {
-        setNotice(`Could not update playback controls: ${errorMessage(error)}`);
-      });
-    },
-    [setNotice],
-  );
-
   useEffect(() => {
     try {
       audioRef.current?.setPlaybackRate(playbackSpeed);
     } catch {
       // Playback speed is best-effort if the platform handle rejects it.
     }
-  }, [playbackSpeed, currentTrack?.id]);
+    if (notificationActiveRef.current && currentTrackRef.current) {
+      updateNotification(
+        playbackPlayingRef.current ? 'playing' : 'paused',
+        playbackCurrentTimeRef.current,
+        currentTrackRef.current,
+      );
+    }
+  }, [playbackSpeed, currentTrack?.id, updateNotification]);
+
+  useEffect(() => {
+    if (!notificationActiveRef.current || !currentTrackRef.current) return;
+    const { hasNext, hasPrevious } = resolveNotificationNavigationFlags(
+      playbackQueue,
+      currentTrackRef.current.id,
+      isRepeatAll,
+    );
+    const prevControls = notificationControlsStateRef.current;
+    if (
+      !prevControls.initialized ||
+      prevControls.hasNext !== hasNext ||
+      prevControls.hasPrevious !== hasPrevious
+    ) {
+      updateNotification(
+        playbackPlayingRef.current ? 'playing' : 'paused',
+        playbackCurrentTimeRef.current,
+        currentTrackRef.current,
+      );
+    }
+  }, [playbackQueue, isRepeatAll, updateNotification]);
 
   const setPlaybackQueueSynced = useCallback((queue: Track[]) => {
     const availableQueue = reviewHelpers.filterAvailableTracks(queue) as Track[];
@@ -2264,8 +2476,12 @@ function MusicPlayer() {
       if (updatedActive && updatedActive !== activeTrack) {
         currentTrackRef.current = updatedActive;
         setCurrentTrack(updatedActive);
-        if (playbackPlayingRef.current) {
-          updateNotification('playing', playbackCurrentTimeRef.current, updatedActive);
+        if (notificationActiveRef.current) {
+          updateNotification(
+            playbackPlayingRef.current ? 'playing' : 'paused',
+            playbackCurrentTimeRef.current,
+            updatedActive,
+          );
         }
       }
     }
@@ -2342,8 +2558,18 @@ function MusicPlayer() {
     };
   }, [isLoading, setPlaybackQueueSynced]);
 
-  const clearCurrentPlayback = useCallback((hideNotification = true) => {
+  const clearSeekHold = useCallback(() => {
+    seekHoldActiveRef.current = false;
+    if (seekHoldIntervalRef.current !== null) {
+      clearInterval(seekHoldIntervalRef.current);
+      seekHoldIntervalRef.current = null;
+    }
+  }, []);
+
+  const clearCurrentPlayback = useCallback((hideNotificationControls = true) => {
+    clearSeekHold();
     cancelPendingCrossfade();
+    interruptedPlaybackRef.current = false;
     try {
       audioRefA.current?.pause();
       audioRefB.current?.pause();
@@ -2352,6 +2578,20 @@ function MusicPlayer() {
     } catch {
       // Transport cleanup is best-effort.
     }
+    try {
+      equalizerSourceA.current?.disconnect();
+    } catch {
+      // Node may already be detached when AudioHost unmounts.
+    }
+    try {
+      equalizerSourceB.current?.disconnect();
+    } catch {
+      // Node may already be detached when AudioHost unmounts.
+    }
+    equalizerSourceA.current = null;
+    equalizerSourceB.current = null;
+    equalizerElementA.current = null;
+    equalizerElementB.current = null;
     restoredPositionRef.current = null;
     restorePlayOnLoadRef.current = false;
     currentTrackIdRef.current = null;
@@ -2368,12 +2608,10 @@ function MusicPlayer() {
     setStopAfterCurrentTrack(false);
     setCurrentTrack(null);
     setPlayback({ currentTime: 0, duration: 0, playing: false });
-    if (hideNotification) {
-      void PlaybackNotificationManager.hide().catch((error: unknown) => {
-        setNotice(`Could not close playback controls: ${errorMessage(error)}`);
-      });
+    if (hideNotificationControls) {
+      hideNotification({ reportError: true });
     }
-  }, [cancelPendingCrossfade]);
+  }, [cancelPendingCrossfade, clearSeekHold, hideNotification]);
 
   const playTrack = (
     track: Track,
@@ -2832,6 +3070,43 @@ function MusicPlayer() {
     }
   }, [audioContext, setNotice, updateNotification]);
 
+  const pauseActivePlayback = useCallback(() => {
+    if (
+      crossfadeIntervalRef.current !== null ||
+      crossfadeIncomingRef.current ||
+      crossfadeTriggeredRef.current
+    ) {
+      cancelPendingCrossfade();
+    } else {
+      try {
+        const inactiveSlot = activeAudioSlotRef.current === 'a'
+          ? audioRefB.current
+          : audioRefA.current;
+        inactiveSlot?.pause();
+        inactiveSlot?.setVolume(0);
+      } catch {
+        // Inactive slot cleanup is best-effort.
+      }
+    }
+    restorePlayOnLoadRef.current = false;
+    playbackPlayingRef.current = false;
+    try {
+      audioRef.current?.pause();
+    } catch {
+      // Pausing active playback is best-effort if the handle rejects it.
+    }
+    setPlayback((status) => (status.playing ? { ...status, playing: false } : status));
+    updateNotification('paused', playbackCurrentTimeRef.current);
+  }, [cancelPendingCrossfade, updateNotification]);
+
+  const stopPlayback = useCallback(() => {
+    flushPendingListeningSeconds();
+    clearCurrentPlayback(true);
+    setIsPlayerOpen(false);
+    persistPlaybackSession();
+    setNotice('Playback stopped.');
+  }, [clearCurrentPlayback, flushPendingListeningSeconds, persistPlaybackSession]);
+
   const togglePlayback = () => {
     const activeTrack = currentTrackRef.current;
     if (!activeTrack) {
@@ -2846,11 +3121,7 @@ function MusicPlayer() {
       return;
     }
     if (playback.playing || restorePlayOnLoadRef.current) {
-      restorePlayOnLoadRef.current = false;
-      playbackPlayingRef.current = false;
-      audioRef.current?.pause();
-      setPlayback((status) => (status.playing ? { ...status, playing: false } : status));
-      updateNotification('paused', playbackCurrentTimeRef.current);
+      pauseActivePlayback();
     } else {
       resumeActivePlayback(activeTrack);
     }
@@ -2858,6 +3129,10 @@ function MusicPlayer() {
 
   const seekTo = (position: number) => {
     try {
+      const duration = playbackDurationRef.current;
+      const clampedPosition = Number.isFinite(position)
+        ? Math.max(0, duration > 0 ? Math.min(position, duration) : position)
+        : 0;
       flushPendingListeningSeconds();
       if (
         crossfadeIntervalRef.current !== null ||
@@ -2873,24 +3148,25 @@ function MusicPlayer() {
           ),
         );
       }
-      playbackCurrentTimeRef.current = position;
+      playbackCurrentTimeRef.current = clampedPosition;
       if (restoredPositionRef.current !== null) {
-        restoredPositionRef.current = position;
+        restoredPositionRef.current = clampedPosition;
       }
-      setPlayback((current) => ({ ...current, currentTime: position }));
-      audioRef.current?.seekToTime(position);
-      updateNotification(playbackPlayingRef.current ? 'playing' : 'paused', position);
+      setPlayback((current) => ({ ...current, currentTime: clampedPosition }));
+      audioRef.current?.seekToTime(clampedPosition);
+      if (notificationActiveRef.current) {
+        updateNotification(
+          playbackPlayingRef.current ? 'playing' : 'paused',
+          clampedPosition,
+        );
+      }
     } catch (error) {
       setNotice(`Could not change playback position: ${errorMessage(error)}`);
     }
   };
 
   const stopSeeking = () => {
-    seekHoldActiveRef.current = false;
-    if (seekHoldIntervalRef.current !== null) {
-      clearInterval(seekHoldIntervalRef.current);
-      seekHoldIntervalRef.current = null;
-    }
+    clearSeekHold();
   };
 
   const startSeeking = (direction: 1 | -1) => {
@@ -2947,6 +3223,7 @@ function MusicPlayer() {
       if (
         status.playing &&
         status.duration > 0 &&
+        notificationActiveRef.current &&
         Math.abs(status.duration - lastNotifiedDurationRef.current) >= 1
       ) {
         lastNotifiedDurationRef.current = status.duration;
@@ -3416,22 +3693,6 @@ function MusicPlayer() {
 
       void (async () => {
         if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
-        if (Platform.OS === 'android' && !notificationPermissionRequested.current) {
-          notificationPermissionRequested.current = true;
-          try {
-            const existingPermission = await AudioManager.checkNotificationPermissions();
-            const permission =
-              existingPermission === 'Granted'
-                ? existingPermission
-                : await AudioManager.requestNotificationPermissions();
-            if (permission !== 'Granted') {
-              setNotice('Allow notifications to use Android background playback controls.');
-            }
-          } catch (error) {
-            setNotice(`Could not request playback notifications: ${errorMessage(error)}`);
-          }
-        }
-
         if (!shouldStartPlayback && isActiveSlot) return;
         try {
           if (isActiveSlot && currentTrackIdRef.current !== trackId) return;
@@ -3522,7 +3783,7 @@ function MusicPlayer() {
     }
     clearCurrentPlayback(false);
     setNotice(`Could not play this track: ${reason}`);
-    void PlaybackNotificationManager.hide().catch(() => undefined);
+    hideNotification();
   };
 
   const onAudioPlay = (trackId: string) => {
@@ -3569,7 +3830,9 @@ function MusicPlayer() {
     lastListeningWallTimeRef.current = 0;
     playbackPlayingRef.current = false;
     setPlayback((status) => ({ ...status, playing: false }));
-    updateNotification('paused', playbackCurrentTimeRef.current, currentTrackRef.current);
+    if (notificationActiveRef.current) {
+      updateNotification('paused', playbackCurrentTimeRef.current, currentTrackRef.current);
+    }
   };
 
   const onAudioEnded = (trackId: string) => {
@@ -3627,7 +3890,7 @@ function MusicPlayer() {
       playbackCurrentTimeRef.current = playbackDurationRef.current;
       setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
       setNotice('Playback stopped after the current song.');
-      void PlaybackNotificationManager.hide().catch(() => undefined);
+      hideNotification({ reportError: true });
       return;
     }
     abLoopRef.current = { a: null, b: null };
@@ -3691,20 +3954,27 @@ function MusicPlayer() {
       playbackCurrentTimeRef.current = playbackDurationRef.current;
       playbackPlayingRef.current = false;
       setPlayback((status) => ({ ...status, currentTime: status.duration, playing: false }));
-      void PlaybackNotificationManager.hide().catch((error: unknown) => {
-        setNotice(`Could not close playback controls: ${errorMessage(error)}`);
-      });
+      hideNotification({ reportError: true });
     }
   };
 
   useEffect(() => {
     notificationActions.current = {
       play: () => resumeActivePlayback(currentTrackRef.current),
-      pause: () => audioRef.current?.pause(),
+      pause: () => pauseActivePlayback(),
       next: () => moveTrack(1),
       previous: () => moveTrack(-1),
       seek: (seconds) => seekTo(seconds),
-      stop: () => {
+      skipForward: (seconds) => {
+        const step = Number.isFinite(seconds) && seconds > 0 ? seconds : 15;
+        seekTo(playbackCurrentTimeRef.current + step);
+      },
+      skipBackward: (seconds) => {
+        const step = Number.isFinite(seconds) && seconds > 0 ? seconds : 15;
+        seekTo(playbackCurrentTimeRef.current - step);
+      },
+      stop: () => stopPlayback(),
+      dismiss: () => {
         flushPendingListeningSeconds();
         cancelPendingCrossfade();
         try {
@@ -3715,14 +3985,16 @@ function MusicPlayer() {
           inactiveSlot?.setVolume(0);
           audioRef.current?.pause();
         } catch {
-          // Notification stop cleanup is best-effort.
+          // Notification dismiss cleanup is best-effort.
         }
+        restorePlayOnLoadRef.current = false;
         listeningTrackRef.current = null;
         lastListeningPositionRef.current = 0;
         lastListeningWallTimeRef.current = 0;
         playbackPlayingRef.current = false;
         setPlayback((status) => ({ ...status, playing: false }));
-        void PlaybackNotificationManager.hide().catch(() => undefined);
+        persistPlaybackSession();
+        hideNotification({ reportError: true });
       },
     };
   });
@@ -3744,15 +4016,74 @@ function MusicPlayer() {
       PlaybackNotificationManager.addEventListener('playbackNotificationSeekTo', (event) =>
         notificationActions.current.seek(event.value),
       ),
+      PlaybackNotificationManager.addEventListener('playbackNotificationSkipForward', (event) =>
+        notificationActions.current.skipForward(event.value),
+      ),
+      PlaybackNotificationManager.addEventListener('playbackNotificationSkipBackward', (event) =>
+        notificationActions.current.skipBackward(event.value),
+      ),
       PlaybackNotificationManager.addEventListener('playbackNotificationStop', () =>
         notificationActions.current.stop(),
       ),
       PlaybackNotificationManager.addEventListener('playbackNotificationDismissed', () =>
-        notificationActions.current.stop(),
+        notificationActions.current.dismiss(),
       ),
     ];
 
-    return () => subscriptions.forEach((subscription) => subscription.remove());
+    if (
+      Platform.OS === 'web' &&
+      typeof navigator !== 'undefined' &&
+      'mediaSession' in navigator
+    ) {
+      const session = navigator.mediaSession;
+      try {
+        session.setActionHandler('play', () => notificationActions.current.play());
+        session.setActionHandler('pause', () => notificationActions.current.pause());
+        session.setActionHandler('nexttrack', () => notificationActions.current.next());
+        session.setActionHandler('previoustrack', () => notificationActions.current.previous());
+        session.setActionHandler('stop', () => notificationActions.current.stop());
+        session.setActionHandler('seekto', (details) => {
+          if (typeof details.seekTime === 'number') {
+            notificationActions.current.seek(details.seekTime);
+          }
+        });
+        session.setActionHandler('seekforward', (details) =>
+          notificationActions.current.skipForward(details.seekOffset ?? 15),
+        );
+        session.setActionHandler('seekbackward', (details) =>
+          notificationActions.current.skipBackward(details.seekOffset ?? 15),
+        );
+      } catch {
+        // Ignore unsupported browser MediaSession action handlers.
+      }
+    }
+
+    return () => {
+      subscriptions.forEach((subscription) => subscription.remove());
+      if (
+        Platform.OS === 'web' &&
+        typeof navigator !== 'undefined' &&
+        'mediaSession' in navigator
+      ) {
+        const actions: MediaSessionAction[] = [
+          'play',
+          'pause',
+          'nexttrack',
+          'previoustrack',
+          'stop',
+          'seekto',
+          'seekforward',
+          'seekbackward',
+        ];
+        actions.forEach((action) => {
+          try {
+            navigator.mediaSession.setActionHandler(action, null);
+          } catch {
+            // Best-effort MediaSession action cleanup.
+          }
+        });
+      }
+    };
   }, []);
 
   const importAudioFiles = useCallback(async (
@@ -7304,6 +7635,10 @@ function MusicPlayer() {
           event.stopPropagation();
           togglePlayback();
         }}
+        onStopPlayback={(event) => {
+          event.stopPropagation();
+          stopPlayback();
+        }}
         onNext={(event) => {
           event.stopPropagation();
           if (seekHoldActiveRef.current) {
@@ -7413,6 +7748,7 @@ function MusicPlayer() {
         onNextLongPress={() => startSeeking(1)}
         onPressOut={stopSeeking}
         onTogglePlayback={togglePlayback}
+        onStopPlayback={stopPlayback}
         onRepeatChange={() => {
           if (!isRepeating && !isRepeatAll) {
             cancelPendingCrossfade();

@@ -72,6 +72,7 @@ export function BottomDock({
   onPreviousLongPress,
   onPreviousPressOut,
   onTogglePlayback,
+  onStopPlayback,
   onNext,
   onNextPressIn,
   onNextLongPress,
@@ -108,6 +109,7 @@ export function BottomDock({
   onPreviousLongPress: (event: { stopPropagation: () => void }) => void;
   onPreviousPressOut: () => void;
   onTogglePlayback: (event: { stopPropagation: () => void }) => void;
+  onStopPlayback?: (event: { stopPropagation: () => void }) => void;
   onNext: (event: { stopPropagation: () => void }) => void;
   onNextPressIn: (event: { stopPropagation: () => void }) => void;
   onNextLongPress: (event: { stopPropagation: () => void }) => void;
@@ -204,6 +206,18 @@ export function BottomDock({
               >
                 <Text style={styles.miniSkipGlyph}>▶|</Text>
               </Pressable>
+              {onStopPlayback && (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Stop playback"
+                  accessibilityHint="Stops playback and hides the playback notification."
+                  onPress={onStopPlayback}
+                  hitSlop={8}
+                  style={styles.miniSkipButton}
+                >
+                  <Text style={styles.miniSkipGlyph}>■</Text>
+                </Pressable>
+              )}
             </Pressable>
           </GlassSurface>
         )}
