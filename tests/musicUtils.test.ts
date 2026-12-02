@@ -10,6 +10,7 @@ import {
   insertTrackNextInQueue,
   isAudioAsset,
   isPickerCancelled,
+  isPlaylist,
   isTrack,
   isTrackBookmark,
   matchM3uLibraryEntry,
@@ -275,4 +276,20 @@ test('sorts numeric fields numerically with missing values last and avoids group
   assert.equal(groupSortValue(groupWithoutBpm, 'bpm', 'albums'), '');
   assert.equal(groupSortValue(groupWithoutBpm, 'year', 'albums'), '');
   assert.equal(groupSortValue(groupWithoutBpm, 'name', 'albums'), 'Zebra Album');
+});
+
+test('validates Playlist records strictly', () => {
+  const validPlaylist = {
+    id: 'pl-1',
+    name: 'Roadtrip',
+    trackIds: ['t1', 't2'],
+    createdAt: 100,
+    updatedAt: 200,
+  };
+  assert.equal(isPlaylist(validPlaylist), true);
+  assert.equal(isPlaylist({ ...validPlaylist, id: '   ' }), false);
+  assert.equal(isPlaylist({ ...validPlaylist, name: '' }), false);
+  assert.equal(isPlaylist({ ...validPlaylist, createdAt: Number.NaN }), false);
+  assert.equal(isPlaylist({ ...validPlaylist, updatedAt: -1 }), false);
+  assert.equal(isPlaylist({ ...validPlaylist, trackIds: ['t1', 123] }), false);
 });

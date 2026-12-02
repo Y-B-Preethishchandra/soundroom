@@ -800,7 +800,7 @@ function MusicPlayer() {
     let timeout: ReturnType<typeof setTimeout> | null = null;
     if (!gaplessPlayback && crossfadeSeconds === 0) {
       timeout = setTimeout(() => setIncomingTrack(null), 0);
-    } else if (isRepeating || !currentTrack) {
+    } else if (isRepeating || stopAfterCurrentTrack || !currentTrack) {
       timeout = setTimeout(() => setIncomingTrack(null), 0);
     } else {
       const nextIndex = nextAvailableQueueIndex(
@@ -821,7 +821,15 @@ function MusicPlayer() {
     return () => {
       if (timeout !== null) clearTimeout(timeout);
     };
-  }, [crossfadeSeconds, currentTrack, gaplessPlayback, isRepeatAll, isRepeating, playbackQueue]);
+  }, [
+    crossfadeSeconds,
+    currentTrack,
+    gaplessPlayback,
+    isRepeatAll,
+    isRepeating,
+    playbackQueue,
+    stopAfterCurrentTrack,
+  ]);
 
   const persistPlaybackSession = useCallback(() => {
     if (isLoading) return;
@@ -1080,6 +1088,27 @@ function MusicPlayer() {
     }
     setIncomingTrack(null);
   }, []);
+
+  const resetActiveCrossfade = useCallback(() => {
+    if (
+      crossfadeIntervalRef.current !== null ||
+      crossfadeIncomingRef.current ||
+      crossfadeTriggeredRef.current
+    ) {
+      cancelPendingCrossfade();
+      try {
+        audioRef.current?.setVolume(
+          effectiveTrackVolume(
+            playerVolumeRef.current,
+            currentTrackRef.current,
+            replayGainEnabledRef.current,
+          ),
+        );
+      } catch {
+        // Active-slot volume restoration is best-effort.
+      }
+    }
+  }, [cancelPendingCrossfade]);
 
   const ensureNotificationPermission = useCallback(async () => {
     if (Platform.OS !== 'android') return;
@@ -2702,6 +2731,7 @@ function MusicPlayer() {
   };
 
   const toggleShuffle = () => {
+    resetActiveCrossfade();
     if (isShuffling) {
       setIsShuffling(false);
       const restoredQueue = currentTrack
@@ -2762,6 +2792,7 @@ function MusicPlayer() {
       playTrack(track, nextQueue);
       return;
     }
+    resetActiveCrossfade();
     setPlaybackQueueSynced(nextQueue);
     setNotice(`Playing “${track.title}” next.`);
   };
@@ -2898,6 +2929,7 @@ function MusicPlayer() {
     const reordered = [...queue];
     const [movedTrack] = reordered.splice(sourceIndex, 1);
     reordered.splice(boundedTarget, 0, movedTrack);
+    resetActiveCrossfade();
     if (reduceMotion) {
       playbackQueueRef.current = reordered;
       setPlaybackQueue(reordered);
@@ -2934,7 +2966,7 @@ function MusicPlayer() {
     }
     playbackQueueRef.current = reordered;
     setPlaybackQueue(reordered);
-  }, [queueRowOffsets, reduceMotion]);
+  }, [queueRowOffsets, reduceMotion, resetActiveCrossfade]);
 
   const removeQueueTrack = (track: Track, index: number) => {
     const updatedQueue = playbackQueueRef.current.filter((item) => item.id !== track.id);
@@ -3401,9 +3433,19 @@ function MusicPlayer() {
               currentTrackIdRef.current !== trackId ||
               incomingTrackRef.current?.id !== nextTrack.id
             ) {
-              if (crossfadeIntervalRef.current !== null) {
-                clearInterval(crossfadeIntervalRef.current);
-                crossfadeIntervalRef.current = null;
+              cancelPendingCrossfade();
+              if (currentTrackIdRef.current === trackId) {
+                try {
+                  audioRef.current?.setVolume(
+                    effectiveTrackVolume(
+                      playerVolumeRef.current,
+                      currentTrackRef.current,
+                      replayGainEnabledRef.current,
+                    ),
+                  );
+                } catch {
+                  // Active-slot volume restoration is best-effort.
+                }
               }
               return;
             }
@@ -7870,7 +7912,11 @@ function MusicPlayer() {
         onClose={() => setIsQueueOpen(false)}
         onToggleAdding={() => setIsAddingQueueTracks((value) => !value)}
         onClear={() => {
+          flushPendingListeningSeconds();
+          clearCurrentPlayback(true);
           setPlaybackQueueSynced([]);
+          setIsPlayerOpen(false);
+          persistPlaybackSession();
           setNotice('Playback queue cleared.');
         }}
         onAddTrack={(track) => addTracksToQueue([track], track.title)}

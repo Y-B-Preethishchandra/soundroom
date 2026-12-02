@@ -755,6 +755,7 @@ export default function IPTVScreen({
   const nativeLoadingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeStreamUrlRef = useRef<string | null>(null);
   const sourceLoadingRef = useRef(false);
+  const nativeStatusRef = useRef(status);
   const loadedSourceKeyRef = useRef<string | null>(null);
   const vlcDesiredPlayingRef = useRef(false);
   const nativeDesiredPlayingRef = useRef(true);
@@ -967,6 +968,7 @@ export default function IPTVScreen({
     }
     systemPausedNativeRef.current = false;
     nativeDesiredPlayingRef.current = true;
+    sourceLoadingRef.current = nativeStatusRef.current !== "error";
     player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
     return cleanup;
@@ -982,6 +984,10 @@ export default function IPTVScreen({
 
   useEffect(() => {
     if (!active || isCasting || !selectedChannel || isUsingVlc) return;
+
+    if (status === "idle" || status === "loading" || status === "readyToPlay") {
+      sourceLoadingRef.current = true;
+    }
 
     if (status === "loading") {
       sourceLoadingRef.current = true;
@@ -1012,7 +1018,12 @@ export default function IPTVScreen({
             Platform.OS === "web" ? "web" : "native",
           );
           if (nativeError) {
+            systemPausedNativeRef.current = true;
+            nativeDesiredPlayingRef.current = false;
+            setIsRetrying(false);
+            setVlcError(nativeError);
             setRecoveryMessage(nativeError);
+            player.pause();
             return;
           }
           setRecoveryMessage("The stream did not respond. Trying another source…");
@@ -1147,7 +1158,12 @@ export default function IPTVScreen({
         Platform.OS === "web" ? "web" : "native",
       );
       if (nativeError) {
+        systemPausedNativeRef.current = true;
+        nativeDesiredPlayingRef.current = false;
+        setIsRetrying(false);
+        setVlcError(nativeError);
         setRecoveryMessage(nativeError);
+        player.pause();
         return;
       }
       if (Platform.OS !== "web") player.maxResolution = null;
@@ -1202,9 +1218,14 @@ export default function IPTVScreen({
     player,
     selectedChannel?.fallbackUrls,
     selectedChannel?.id,
+    selectedChannel?.playbackOptions,
     selectedChannel?.url,
     status,
   ]);
+
+  useEffect(() => {
+    nativeStatusRef.current = status;
+  }, [status]);
 
   const retryPlayback = () => {
     if (!selectedChannel || isCasting) return;
@@ -1260,6 +1281,7 @@ export default function IPTVScreen({
     systemPausedNativeRef.current = false;
     nativeDesiredPlayingRef.current = true;
     setIsRetrying(true);
+    sourceLoadingRef.current = nativeStatusRef.current !== "error";
     player.replace(buildVideoSource(selectedChannel, selectedChannel.url));
     player.play();
   };
@@ -1362,7 +1384,7 @@ export default function IPTVScreen({
           setVlcIsLoading(false);
           retryAttemptRef.current = 0;
           qualityLimitIndexRef.current = 0;
-          sourceLoadingRef.current = false;
+          sourceLoadingRef.current = nativeStatusRef.current !== "error";
           if (Platform.OS !== "web") player.maxResolution = null;
           setRecoveryMessage(
             `Trying backup stream ${nextIndex + 1} of ${candidates.length}…`,

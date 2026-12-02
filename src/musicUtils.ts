@@ -183,13 +183,15 @@ export function sanitizeMetadataOverrides(
   return Object.keys(cleaned).length > 0 ? cleaned : undefined;
 }
 
+const finiteNonNegative = (item: unknown): item is number =>
+  typeof item === 'number' && Number.isFinite(item) && item >= 0;
+
+const optionalFiniteNonNegative = (item: unknown): item is number | undefined =>
+  item === undefined || finiteNonNegative(item);
+
 export function isTrack(value: unknown): value is Track {
   if (typeof value !== 'object' || value === null) return false;
   const track = value as Partial<Track>;
-  const finiteNonNegative = (item: unknown) =>
-    typeof item === 'number' && Number.isFinite(item) && item >= 0;
-  const optionalFiniteNonNegative = (item: unknown) =>
-    item === undefined || finiteNonNegative(item);
   return (
     typeof track.id === 'string' &&
     track.id.trim().length > 0 &&
@@ -265,11 +267,13 @@ export function isPlaylist(value: unknown): value is Playlist {
   const playlist = value as Partial<Playlist>;
   return (
     typeof playlist.id === 'string' &&
+    playlist.id.trim().length > 0 &&
     typeof playlist.name === 'string' &&
+    playlist.name.trim().length > 0 &&
     Array.isArray(playlist.trackIds) &&
     playlist.trackIds.every((id) => typeof id === 'string') &&
-    typeof playlist.createdAt === 'number' &&
-    typeof playlist.updatedAt === 'number' &&
+    finiteNonNegative(playlist.createdAt) &&
+    finiteNonNegative(playlist.updatedAt) &&
     (playlist.generatedByAi === undefined || typeof playlist.generatedByAi === 'boolean')
   );
 }

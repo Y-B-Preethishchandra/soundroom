@@ -51,7 +51,8 @@
     "build:sidestore": "bash scripts/build-sidestore-ipa.sh",
     "lint": "expo lint",
     "test": "node --import tsx --test tests/*.test.ts tests/*.test.cjs",
-    "postinstall": "patch-package"
+    "patch:vlc": "patch-package react-native-vlc-media-player --exclude '(?:^|/)build/|package\\.json$'",
+    "postinstall": "patch-package --error-on-fail"
   },
   "private": true,
   "allowScripts": {
