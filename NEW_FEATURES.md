@@ -105,3 +105,57 @@ This document catalogs relevant feature ideas for the WaveDeck **Music Player**,
 - **Status:** Implemented
 - **Current state:** `IPTVScreen` calls `refreshAll` automatically on startup after restoring cached sources.
 - **Proposal:** Add a setting (`On launch`, `Every 6h`, `Every 24h`, or `Manual only`) in [src/storage.ts](/Users/preethishchandray.b/Github/wavedeck/src/storage.ts) to control background refresh frequency and reduce unnecessary downloads on metered connections.
+
+---
+
+## Upcoming Proposals (Next Batch)
+
+### Music Player Proposals
+
+#### 9. Multi-Select Batch Operations
+- **Status:** Proposed
+- **Current state:** Track rows only support single-track actions (`TrackOptionsSheet`) or whole-group queueing.
+- **Proposal:** Add a selection mode in song and playlist views inside [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) to batch-add tracks to playlists, batch-enqueue, favorite/unfavorite, edit shared album/genre tags, or remove multiple songs at once.
+
+#### 10. Real-Time Audio Spectrum Visualizer & Preamp Control
+- **Status:** Proposed
+- **Current state:** [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx) connects a native `AudioContext` chain with ReplayGain gain + 5 peaking `BiquadFilterNode` bands, while [EqualizerSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/EqualizerSheet.tsx) exposes only the 5 band sliders.
+- **Proposal:** Tap an `AnalyserNode` into the existing audio graph to render an optional liquid-glass spectrum/level visualizer inside [NowPlayingSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx), and add a manual **Preamp** gain slider alongside EQ presets.
+
+#### 11. Long-Form / Audiobook & Mix Playback Mode
+- **Status:** Proposed
+- **Current state:** Only the single last-played track persists its resume timestamp (`PLAYBACK_SESSION_KEY`), and notification `skipForward`/`skipBackward` controls remain disabled in [App.tsx](/Users/preethishchandray.b/Github/wavedeck/App.tsx).
+- **Proposal:** Persist per-track **Remember position** state (extending timestamp bookmarks in [NowPlayingSheet.tsx](/Users/preethishchandray.b/Github/wavedeck/src/components/NowPlayingSheet.tsx)) and enable configurable `±15s / ±30s` skip buttons in both the in-app player and lock-screen notification controls.
+
+#### 12. Rule-Based Smart Playlists & Library Duplicate Cleanup UI
+- **Status:** Proposed
+- **Current state:** `Track` records already persist `bpm`, `year`, `addedAt`, `playCount`, `favorite`, `lastPlayedAt`, and `aiTags`, while duplicate detection runs only during import.
+- **Proposal:** Add rule-based auto-updating playlists (e.g., *Recently Added*, *Unplayed*, *High BPM*, *Never Skipped Favorites*, or saved AI mood/genre queries) plus an on-demand duplicate scanner to compare and prune redundant library files.
+
+---
+
+### IPTV Player Proposals
+
+#### 8. Xtream Codes Login & Live / VOD / Series Separation
+- **Status:** Proposed
+- **Current state:** [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx) and [src/playlist.ts](/Users/preethishchandray.b/Github/wavedeck/src/playlist.ts) support M3U/M3U8 and XMLTV sources and display all entries in one flat channel list.
+- **Proposal:** Add an **Xtream Codes** source option (server URL + username + password, deriving live streams and XMLTV EPG) and split **Live TV**, **Movies (VOD)**, and **Series** sections with per-item resume position persistence for seekable VOD/Series playback.
+
+#### 9. Timeline EPG TV Grid & Catch-Up Support
+- **Status:** Proposed
+- **Current state:** The guide shows a "What's On Now" card list and up to 4 upcoming entries for `selectedChannel`.
+- **Proposal:** Add a horizontal **channels × hours timeline EPG grid** (touch + Android TV D-pad navigable) and parse `#EXTINF` `catchup` / `catchup-source` attributes to play past programmes directly when supported by the provider.
+
+#### 10. Stream Diagnostics Overlay & Floating Cross-Tab Mini-Player
+- **Status:** Proposed
+- **Current state:** Switching away from the IPTV tab pauses video (`!active` pauses both `player` and `VlcStreamPlayer` in [IPTVScreen.tsx](/Users/preethishchandray.b/Github/wavedeck/IPTVScreen.tsx)), and active recovery internals are not exposed cleanly.
+- **Proposal:** Add an optional **Stream Stats / Info** toggle showing active player engine (`expo-video` vs `VLC` vs `Chromecast`), resolution cap, current stream index/URL, and retry state, plus an optional mini-player dock when browsing Music or Settings.
+
+---
+
+### Cross-App & Backup Proposals
+
+#### 4. Unified App Backup Including IPTV & Settings
+- **Status:** Proposed
+- **Current state:** Music exports/imports a portable JSON backup (playlists, metadata overrides, EQ presets, stats), whereas IPTV sources, guide links, favorite ordering, hidden groups, and parental PIN settings in [src/storage.ts](/Users/preethishchandray.b/Github/wavedeck/src/storage.ts) have no export/import flow.
+- **Proposal:** Include IPTV sources, guide links, favorites, hidden groups, and preferences in the portable JSON backup/restore format for seamless device migrations.

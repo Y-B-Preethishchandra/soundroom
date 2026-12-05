@@ -11,6 +11,8 @@ export type VlcStreamPlayerProps = {
   retryKey: number;
   resizeMode?: "contain" | "cover" | "fill";
   selectedAudioTrackId?: number;
+  muted?: boolean;
+  volume?: number;
   style: StyleProp<ViewStyle>;
   onError: (message: string) => void;
   onLoading: (loading: boolean) => void;

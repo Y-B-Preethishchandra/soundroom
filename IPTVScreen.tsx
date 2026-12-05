@@ -15,6 +15,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
+  BackHandler,
   FlatList,
   KeyboardAvoidingView,
   Modal,
@@ -26,6 +27,7 @@ import {
   useWindowDimensions,
   View,
 } from "react-native";
+import { VolumeManager } from "react-native-volume-manager";
 import IPTVCastControls from "./IPTVCastControls";
 import Pressable from "./src/TVFocusablePressable";
 import VlcStreamPlayer from "./src/components/VlcStreamPlayer";
@@ -294,6 +296,7 @@ export default function IPTVScreen({
   sleepTimerRemainingMinutes = 0,
   sleepTimerPauseVersion = 0,
   onOpenSleepTimer,
+  onOpenSettings,
   onActivateTab,
 }: {
   active: boolean;
@@ -304,6 +307,7 @@ export default function IPTVScreen({
   sleepTimerRemainingMinutes?: number;
   sleepTimerPauseVersion?: number;
   onOpenSleepTimer?: () => void;
+  onOpenSettings?: () => void;
   onActivateTab?: () => void;
 }) {
   const [sources, setSources] = useState<PlaylistSource[]>([]);
@@ -386,8 +390,15 @@ export default function IPTVScreen({
   const [vlcIsLoading, setVlcIsLoading] = useState(false);
   const [vlcError, setVlcError] = useState("");
   const [vlcRetryKey, setVlcRetryKey] = useState(0);
-  const { width } = useWindowDimensions();
+  const { width, height: windowHeight } = useWindowDimensions();
+  const isTvDevice = Platform.isTV;
+  const isAndroidTv = Platform.OS === "android" && Platform.isTV;
   const isCompact = width < 850;
+  const videoViewRef = useRef<VideoView | null>(null);
+  const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
+  const [showTvOverlayControls, setShowTvOverlayControls] = useState(true);
+  const [systemVolume, setSystemVolume] = useState(1);
+  const [isMuted, setIsMuted] = useState(false);
   const colors = useMemo(() => {
     const shared = THEME_COLORS[theme];
     return {
@@ -405,7 +416,7 @@ export default function IPTVScreen({
       dangerBg: shared.errorSurface,
     };
   }, [theme]);
-  const styles = useMemo(() => createStyles(colors), [colors]);
+  const styles = useMemo(() => createStyles(colors, isAndroidTv), [colors, isAndroidTv]);
   const networkState = Network.useNetworkState();
   const isOffline = networkState.isConnected === false;
   const isOfflineRef = useRef(isOffline);
@@ -609,7 +620,7 @@ export default function IPTVScreen({
             : "Could not prepare the channel list.",
         );
       });
-    }, 100);
+    }, 40);
     return () => {
       cancelled = true;
       clearTimeout(timeout);
@@ -685,6 +696,10 @@ export default function IPTVScreen({
         ? [selectedChannel.url, ...(selectedChannel.fallbackUrls ?? [])]
         : [],
     [selectedChannel],
+  );
+  const hasCastableCandidate = useMemo(
+    () => castStreamUrls.some((url) => /^https?:\/\//i.test(url.trim())),
+    [castStreamUrls],
   );
   const guideMatchResolution = useMemo(() => {
     if (!selectedChannel) {
@@ -1314,9 +1329,114 @@ export default function IPTVScreen({
     setIsRetrying(false);
     setRecoveryMessage("");
     setPlayerMenu(null);
+    setIsPlayerFullscreen(false);
     selectChannel(null);
     setNotice("IPTV playback stopped.");
   }, [player, selectChannel]);
+
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    let mounted = true;
+    const subscription = VolumeManager.addVolumeListener(({ volume, type }) => {
+      if (Platform.OS === "android" && type !== undefined && type !== "music") return;
+      if (mounted && Number.isFinite(volume)) {
+        setSystemVolume(Math.max(0, Math.min(1, volume)));
+      }
+    });
+    void VolumeManager.getVolume()
+      .then(({ volume }) => {
+        if (mounted && Number.isFinite(volume)) {
+          setSystemVolume(Math.max(0, Math.min(1, volume)));
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      mounted = false;
+      subscription.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    player.muted = isMuted;
+  }, [isMuted, player]);
+
+  useEffect(() => {
+    if (!active || !selectedChannel || selectedChannel.streamError) {
+      setIsPlayerFullscreen(false);
+    }
+  }, [active, selectedChannel]);
+
+  useEffect(() => {
+    if (Platform.OS !== "android" || !active || !isPlayerFullscreen) return;
+    const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
+      setIsPlayerFullscreen(false);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [active, isPlayerFullscreen]);
+
+  const adjustVolume = useCallback((delta: number) => {
+    const nextVolume = Math.max(0, Math.min(1, Math.round((systemVolume + delta) * 10) / 10));
+    setSystemVolume(nextVolume);
+    if (nextVolume > 0 && isMuted) {
+      setIsMuted(false);
+    }
+    if (Platform.OS === "web") {
+      player.volume = nextVolume;
+      if (nextVolume === 0) setIsMuted(true);
+      return;
+    }
+    void VolumeManager.setVolume(nextVolume, {
+      type: "music",
+      showUI: true,
+    }).catch(() => {
+      player.volume = nextVolume;
+    });
+  }, [isMuted, player, systemVolume]);
+
+  const toggleMute = useCallback(() => {
+    setIsMuted((current) => !current);
+  }, []);
+
+  const togglePlayerFullscreen = useCallback(() => {
+    if (!selectedChannel || selectedChannel.streamError) return;
+    if (!isAndroidTv && !isUsingVlc && Platform.OS !== "web" && videoViewRef.current) {
+      void videoViewRef.current.enterFullscreen().catch(() => {
+        setIsPlayerFullscreen((current) => !current);
+      });
+      return;
+    }
+    setIsPlayerFullscreen((current) => {
+      const next = !current;
+      if (next) setShowTvOverlayControls(true);
+      return next;
+    });
+  }, [isAndroidTv, isUsingVlc, selectedChannel]);
+
+  const togglePlayPause = useCallback(() => {
+    if (isCasting) return;
+    if (isUsingVlc) {
+      const nextPlaying = !vlcDesiredPlayingRef.current;
+      vlcDesiredPlayingRef.current = nextPlaying;
+      setVlcIsPlaying(nextPlaying);
+    } else if (isPlaying) {
+      nativeDesiredPlayingRef.current = false;
+      player.pause();
+    } else {
+      systemPausedNativeRef.current = false;
+      nativeDesiredPlayingRef.current = true;
+      player.play();
+    }
+  }, [isCasting, isPlaying, isUsingVlc, player]);
+
+  const cycleVideoContentFit = useCallback(() => {
+    const order: VideoContentFitMode[] = ["contain", "cover", "fill"];
+    const currentMode = settings.videoContentFit ?? "contain";
+    const nextMode = order[(order.indexOf(currentMode) + 1) % order.length];
+    updateSettings({ videoContentFit: nextMode });
+  }, [settings.videoContentFit, updateSettings]);
+
+  const volumePercent = Math.round(systemVolume * 100);
 
   const canSeek = Boolean(
     selectedChannel &&
@@ -1339,11 +1459,11 @@ export default function IPTVScreen({
   }, []);
 
   useEffect(() => {
-    if (isCasting && (!selectedChannel || selectedChannel.streamError || isUsingVlc)) {
+    if (isCasting && (isTvDevice || Platform.OS === "web" || !selectedChannel || selectedChannel.streamError)) {
       stopCastRef.current?.();
       setIsCasting(false);
     }
-  }, [isCasting, isUsingVlc, selectedChannel]);
+  }, [isCasting, isTvDevice, selectedChannel]);
   const onVlcError = useCallback((message: string) => {
     if (!selectedChannel) {
       setVlcError(message);
@@ -2486,71 +2606,114 @@ export default function IPTVScreen({
 
   return (
     <View style={styles.app}>
-      {active && <StatusBar style={theme === "dark" ? "light" : "dark"} />}
+      {active && <StatusBar style={theme === "dark" ? "light" : "dark"} hidden={isPlayerFullscreen} />}
       <ScrollView
-        contentContainerStyle={[styles.page, { paddingBottom: bottomInset }]}
+        contentContainerStyle={[
+          styles.page,
+          { paddingBottom: isPlayerFullscreen ? 0 : bottomInset },
+          isPlayerFullscreen && styles.fullscreenPage,
+        ]}
         keyboardShouldPersistTaps="handled"
+        scrollEnabled={!isPlayerFullscreen}
       >
-        <View style={styles.container}>
-          <View style={styles.header}>
-            <View>
-              <Text style={styles.brandEyebrow}>YOUR MUSIC AND STREAMS</Text>
-              <Text style={styles.brand}>
-                WAVEDECK
-              </Text>
-            </View>
-            <View style={styles.headerActions}>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="What's on now live guide"
-                onPress={() => setUtilityModal("whatsOn")}
-                style={({ pressed }) => [
-                  styles.headerSecondaryButton,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.headerSecondaryButtonText}>Now on TV</Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel="IPTV tools, recents, and parental lock"
-                onPress={() => {
-                  setPinInput("");
-                  setPinFormError("");
-                  setUtilityModal("tools");
-                }}
-                style={({ pressed }) => [
-                  styles.headerSecondaryButton,
-                  isParentalLocked && styles.controlButtonActive,
-                  pressed && styles.pressed,
-                ]}
-              >
-                <Text style={styles.headerSecondaryButtonText}>
-                  {isParentalLocked ? "Tools 🔒" : "Tools"}
+        <View style={[styles.container, isPlayerFullscreen && styles.fullscreenContainer]}>
+          {!isPlayerFullscreen ? (
+            <View style={styles.header}>
+              <View>
+                <Text style={styles.brandEyebrow}>YOUR MUSIC AND STREAMS</Text>
+                <Text style={styles.brand}>
+                  WAVEDECK
                 </Text>
-              </Pressable>
-              <Pressable
-                accessibilityRole="button"
-                disabled={isLoading}
-                onPress={() => {
-                  setError("");
-                  setNotice("");
-                  setSourceType("playlist");
-                  setSourceModalOpen(true);
-                }}
-                style={({ pressed }) => [
-                  styles.addButton,
-                  pressed && styles.pressed,
+              </View>
+              <View style={styles.headerActions}>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="What's on now live guide"
+                  accessibilityHint="Browse programmes currently airing across channels."
+                  onPress={() => setUtilityModal("whatsOn")}
+                  style={({ pressed }) => [
+                    styles.headerSecondaryButton,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.headerSecondaryButtonText}>Now on TV</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="IPTV tools, recents, and parental lock"
+                  accessibilityHint="Open recently watched channels, parental lock, reminders, and stream health tools."
+                  onPress={() => {
+                    setPinInput("");
+                    setPinFormError("");
+                    setUtilityModal("tools");
+                  }}
+                  style={({ pressed }) => [
+                    styles.headerSecondaryButton,
+                    isParentalLocked && styles.controlButtonActive,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.headerSecondaryButtonText}>
+                    {isParentalLocked ? "Tools 🔒" : "Tools"}
+                  </Text>
+                </Pressable>
+                {onOpenSettings ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel="Open settings"
+                    accessibilityHint="Opens app appearance and playback settings."
+                    onPress={onOpenSettings}
+                    style={({ pressed }) => [
+                      styles.headerSecondaryButton,
+                      pressed && styles.pressed,
+                    ]}
+                  >
+                    <Text style={styles.headerSecondaryButtonText}>⚙ Settings</Text>
+                  </Pressable>
+                ) : null}
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="Add playlist or guide source"
+                  accessibilityHint="Add an M3U playlist or XMLTV programme guide."
+                  hasTVPreferredFocus={isAndroidTv && !selectedChannel}
+                  disabled={isLoading}
+                  onPress={() => {
+                    setError("");
+                    setNotice("");
+                    setSourceType("playlist");
+                    setSourceModalOpen(true);
+                  }}
+                  style={({ pressed }) => [
+                    styles.addButton,
+                    pressed && styles.pressed,
+                  ]}
+                >
+                  <Text style={styles.addButtonText}>＋ Add source</Text>
+                </Pressable>
+              </View>
+            </View>
+          ) : null}
+
+          <View
+            style={[
+              styles.layout,
+              isCompact && styles.layoutCompact,
+              isPlayerFullscreen && styles.fullscreenContainer,
+            ]}
+          >
+            <View style={[styles.mainColumn, isPlayerFullscreen && styles.fullscreenMainColumn]}>
+              <View
+                style={[
+                  styles.playerCard,
+                  isPlayerFullscreen && {
+                    width: "100%",
+                    height: Math.max(windowHeight, 360),
+                    aspectRatio: undefined,
+                    borderRadius: 0,
+                    borderWidth: 0,
+                  },
                 ]}
               >
-                <Text style={styles.addButtonText}>＋ Add source</Text>
-              </Pressable>
-            </View>
-          </View>
-
-          <View style={[styles.layout, isCompact && styles.layoutCompact]}>
-            <View style={styles.mainColumn}>
-              <View style={styles.playerCard}>
                 {selectedChannel
                   ? (
                     selectedChannel.streamError
@@ -2571,6 +2734,8 @@ export default function IPTVScreen({
                           retryKey={vlcRetryKey}
                           resizeMode={settings.videoContentFit ?? "contain"}
                           selectedAudioTrackId={vlcAudioTrackId}
+                          muted={isMuted}
+                          volume={volumePercent}
                           style={styles.video}
                           onError={onVlcError}
                           onLoading={onVlcLoading}
@@ -2580,17 +2745,20 @@ export default function IPTVScreen({
                       )
                       : (
                         <VideoView
+                          ref={videoViewRef}
                           player={player}
                           style={styles.video}
                           contentFit={settings.videoContentFit ?? "contain"}
-                          nativeControls
-                          fullscreenOptions={{ enable: true }}
+                          nativeControls={!isAndroidTv && !isPlayerFullscreen}
+                          fullscreenOptions={{ enable: !isAndroidTv }}
                           allowsPictureInPicture={Platform.OS !== "web" &&
+                            !isTvDevice &&
                             active &&
                             !isCasting &&
                             isPlaying}
                           startsPictureInPictureAutomatically={
                             Platform.OS !== "web" &&
+                            !isTvDevice &&
                             active &&
                             !isCasting &&
                             isPlaying
@@ -2613,7 +2781,12 @@ export default function IPTVScreen({
                     </View>
                   )}
                 {selectedChannel && showEpgOverlay ? (
-                  <View style={styles.epgOverlay}>
+                  <View
+                    style={[
+                      styles.epgOverlay,
+                      isPlayerFullscreen && styles.epgOverlayFullscreen,
+                    ]}
+                  >
                     <View style={styles.epgOverlayHeader}>
                       <Text style={styles.epgOverlayTitle} numberOfLines={1}>
                         {selectedChannel.name}
@@ -2660,17 +2833,180 @@ export default function IPTVScreen({
                     )}
                   </View>
                 ) : null}
+                {selectedChannel && isPlayerFullscreen ? (
+                  showTvOverlayControls ? (
+                    <View style={styles.tvHudBar}>
+                      <View style={styles.tvHudHeader}>
+                        <View style={styles.tvHudInfo}>
+                          <Text style={styles.tvHudTitle} numberOfLines={1}>
+                            {selectedChannel.name}
+                          </Text>
+                          <Text style={styles.tvHudSub} numberOfLines={1}>
+                            {programmeGuide[0]
+                              ? `NOW: ${programmeGuide[0].title}`
+                              : selectedChannel.group || "Live TV"}
+                          </Text>
+                        </View>
+                        <View style={styles.tvHudVolumeBadge}>
+                          <Text style={styles.tvHudVolumeText}>
+                            {isMuted ? "MUTED" : `VOL ${volumePercent}%`}
+                          </Text>
+                        </View>
+                      </View>
+                      <View style={styles.tvHudActions}>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={isPlaying ? "Pause playback" : "Play playback"}
+                          hasTVPreferredFocus={isAndroidTv && isPlayerFullscreen}
+                          disabled={isCasting}
+                          onPress={togglePlayPause}
+                          style={({ pressed }) => [
+                            styles.tvHudPrimaryButton,
+                            isCasting && styles.controlButtonDisabled,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.primaryControlText}>
+                            {isPlaying ? "Ⅱ Pause" : "▶ Play"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Stop playback"
+                          onPress={stopPlayback}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>■ Stop</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Previous channel"
+                          onPress={() => stepChannel(-1)}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>◀ CH</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Next channel"
+                          onPress={() => stepChannel(1)}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>CH ▶</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Decrease volume"
+                          onPress={() => adjustVolume(-0.1)}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>Vol −</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={isMuted ? "Unmute audio" : "Mute audio"}
+                          accessibilityState={{ selected: isMuted }}
+                          onPress={toggleMute}
+                          style={({ pressed }) => [
+                            styles.tvHudButton,
+                            isMuted && styles.controlButtonActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.controlButtonText}>
+                            {isMuted ? "🔇 Unmute" : "🔊 Mute"}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Increase volume"
+                          onPress={() => adjustVolume(0.1)}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>Vol +</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Toggle live EPG overlay"
+                          accessibilityState={{ selected: showEpgOverlay }}
+                          onPress={() => setShowEpgOverlay((open) => !open)}
+                          style={({ pressed }) => [
+                            styles.tvHudButton,
+                            showEpgOverlay && styles.controlButtonActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.controlButtonText}>EPG</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel={`Aspect mode ${settings.videoContentFit ?? "contain"}. Activate to cycle.`}
+                          onPress={cycleVideoContentFit}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>
+                            {(settings.videoContentFit ?? "contain").toUpperCase()}
+                          </Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Hide fullscreen controls"
+                          onPress={() => setShowTvOverlayControls(false)}
+                          style={({ pressed }) => [styles.tvHudButton, pressed && styles.pressed]}
+                        >
+                          <Text style={styles.controlButtonText}>Hide HUD</Text>
+                        </Pressable>
+                        <Pressable
+                          accessibilityRole="button"
+                          accessibilityLabel="Exit fullscreen"
+                          onPress={togglePlayerFullscreen}
+                          style={({ pressed }) => [
+                            styles.tvHudButton,
+                            styles.controlButtonActive,
+                            pressed && styles.pressed,
+                          ]}
+                        >
+                          <Text style={styles.controlButtonText}>⛶ Exit</Text>
+                        </Pressable>
+                      </View>
+                    </View>
+                  ) : (
+                    <View style={styles.tvHudCollapsedRow}>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Show fullscreen controls"
+                        hasTVPreferredFocus={isAndroidTv && isPlayerFullscreen}
+                        onPress={() => setShowTvOverlayControls(true)}
+                        style={({ pressed }) => [styles.tvHudPill, pressed && styles.pressed]}
+                      >
+                        <Text style={styles.controlButtonText}>Controls</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Exit fullscreen"
+                        onPress={togglePlayerFullscreen}
+                        style={({ pressed }) => [
+                          styles.tvHudPill,
+                          styles.controlButtonActive,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>⛶ Exit</Text>
+                      </Pressable>
+                    </View>
+                  )
+                ) : null}
               </View>
 
-              {selectedChannel && !selectedChannel.streamError
+              {!isPlayerFullscreen && selectedChannel && !selectedChannel.streamError
                 ? (
                   <View style={styles.playerControls}>
-                    {Platform.OS !== "web" && !isUsingVlc
+                    {Platform.OS !== "web" && !isTvDevice
                       ? (
                         <View style={styles.destinationControls}>
                           <View style={styles.destinationHeader}>
                             <Text style={styles.destinationTitle}>
-                              SEND VIDEO TO
+                              {isUsingVlc ? "CAST STREAM (VLC)" : "SEND VIDEO TO"}
                             </Text>
                             {isCasting
                               ? (
@@ -2713,18 +3049,11 @@ export default function IPTVScreen({
                             </View>
                           </View>
                           <Text style={styles.destinationNote}>
-                            AirPlay and Chromecast send video to a display.
-                            Bluetooth routes audio only; choose it from your
-                            device's media output controls.
-                          </Text>
-                        </View>
-                      )
-                      : isUsingVlc
-                      ? (
-                        <View style={styles.destinationControls}>
-                          <Text style={styles.destinationNote}>
-                            This stream is playing with VLC on this device.
-                            AirPlay and Chromecast are unavailable for it.
+                            {isUsingVlc
+                              ? hasCastableCandidate
+                                ? "This channel is using VLC locally. Chromecast casts the HTTP/HTTPS feed directly; iOS AirPlay sends audio/video to compatible displays."
+                                : "This channel is using VLC locally. iOS AirPlay can route playback to compatible displays; Chromecast requires an HTTP or HTTPS stream URL."
+                              : "AirPlay and Chromecast send video to a display. Bluetooth routes audio only; choose it from your device's media output controls."}
                           </Text>
                         </View>
                       )
@@ -2745,22 +3074,11 @@ export default function IPTVScreen({
                       </Pressable>
                       <Pressable
                         accessibilityRole="button"
-                        accessibilityLabel={isPlaying ? "Pause" : "Play"}
+                        accessibilityLabel={isPlaying ? "Pause playback" : "Play playback"}
+                        accessibilityHint="Toggles IPTV stream playback."
+                        hasTVPreferredFocus={isAndroidTv && !isPlayerFullscreen}
                         disabled={isCasting}
-                        onPress={() => {
-                          if (isUsingVlc) {
-                            const nextPlaying = !vlcDesiredPlayingRef.current;
-                            vlcDesiredPlayingRef.current = nextPlaying;
-                            setVlcIsPlaying(nextPlaying);
-                          } else if (isPlaying) {
-                            nativeDesiredPlayingRef.current = false;
-                            player.pause();
-                          } else {
-                            systemPausedNativeRef.current = false;
-                            nativeDesiredPlayingRef.current = true;
-                            player.play();
-                          }
-                        }}
+                        onPress={togglePlayPause}
                         style={({ pressed }) => [
                           styles.primaryControlButton,
                           isCasting && styles.controlButtonDisabled,
@@ -2774,6 +3092,7 @@ export default function IPTVScreen({
                       <Pressable
                         accessibilityRole="button"
                         accessibilityLabel="Stop playback"
+                        accessibilityHint="Stops playback and exits channel view."
                         onPress={stopPlayback}
                         style={({ pressed }) => [
                           styles.controlButton,
@@ -2794,6 +3113,61 @@ export default function IPTVScreen({
                         ]}
                       >
                         <Text style={styles.controlButtonText}>10s ↷</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Decrease volume"
+                        accessibilityHint="Reduces volume by 10 percent."
+                        onPress={() => adjustVolume(-0.1)}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>Vol −</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel={
+                          isMuted
+                            ? `Unmute audio, currently muted at ${volumePercent} percent`
+                            : `Mute audio, volume ${volumePercent} percent`
+                        }
+                        accessibilityState={{ selected: isMuted }}
+                        onPress={toggleMute}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          isMuted && styles.controlButtonActive,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>
+                          {isMuted ? "🔇 Muted" : `🔊 ${volumePercent}%`}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Increase volume"
+                        accessibilityHint="Increases volume by 10 percent."
+                        onPress={() => adjustVolume(0.1)}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>Vol +</Text>
+                      </Pressable>
+                      <Pressable
+                        accessibilityRole="button"
+                        accessibilityLabel="Enter fullscreen"
+                        accessibilityHint="Opens fullscreen video view with remote controls."
+                        onPress={togglePlayerFullscreen}
+                        style={({ pressed }) => [
+                          styles.controlButton,
+                          pressed && styles.pressed,
+                        ]}
+                      >
+                        <Text style={styles.controlButtonText}>⛶ Full</Text>
                       </Pressable>
                       <Text style={styles.playbackTime}>
                         {isUsingVlc
@@ -3187,6 +3561,8 @@ export default function IPTVScreen({
                 )
                 : null}
 
+              {!isPlayerFullscreen ? (
+                <>
               <View style={styles.nowPlaying}>
                 <View style={styles.nowPlayingText}>
                   <Text style={styles.sectionEyebrow}>
@@ -3537,8 +3913,11 @@ export default function IPTVScreen({
                 }
                 renderItem={({ item, index }) => renderChannelRow(item, index)}
               />
+                </>
+              ) : null}
             </View>
 
+            {!isPlayerFullscreen ? (
             <View style={[styles.sidebar, isCompact && styles.sidebarCompact]}>
               <View style={styles.sidebarHeader}>
                 <View>
@@ -3690,20 +4069,25 @@ export default function IPTVScreen({
                 streams may not be available in every region.
               </Text>
             </View>
+            ) : null}
           </View>
 
-          {error
-            ? (
-              <Text accessibilityRole="alert" style={styles.errorBanner}>
-                {error}
-              </Text>
-            )
-            : null}
-          {notice ? <Text style={styles.noticeBanner}>{notice}</Text> : null}
+          {!isPlayerFullscreen ? (
+            <>
+              {error
+                ? (
+                  <Text accessibilityRole="alert" style={styles.errorBanner}>
+                    {error}
+                  </Text>
+                )
+                : null}
+              {notice ? <Text style={styles.noticeBanner}>{notice}</Text> : null}
 
-          <Text style={styles.footer}>
-            Use playlists and streams you have permission to access.
-          </Text>
+              <Text style={styles.footer}>
+                Use playlists and streams you have permission to access.
+              </Text>
+            </>
+          ) : null}
         </View>
       </ScrollView>
 
@@ -4582,45 +4966,60 @@ export default function IPTVScreen({
   );
 }
 
-function createStyles(colors: IPTVColors) {
+function createStyles(colors: IPTVColors, isAndroidTv = false) {
   return StyleSheet.create({
     app: { flex: 1, backgroundColor: colors.bg },
-    page: { flexGrow: 1, paddingHorizontal: 22, paddingVertical: 28 },
-    container: { width: "100%", maxWidth: 1180, alignSelf: "center" },
+    page: {
+      flexGrow: 1,
+      paddingHorizontal: isAndroidTv ? 36 : 22,
+      paddingVertical: isAndroidTv ? 20 : 28,
+    },
+    fullscreenPage: { paddingHorizontal: 0, paddingVertical: 0 },
+    container: {
+      width: "100%",
+      maxWidth: isAndroidTv ? 1600 : 1180,
+      alignSelf: "center",
+    },
+    fullscreenContainer: { maxWidth: "100%", width: "100%", flex: 1 },
+    fullscreenMainColumn: { width: "100%", flex: 1 },
     header: {
-      minHeight: 76,
+      minHeight: isAndroidTv ? 68 : 76,
       flexDirection: "row",
       flexWrap: "wrap",
       alignItems: "center",
       justifyContent: "space-between",
       gap: 12,
-      marginBottom: 24,
+      marginBottom: isAndroidTv ? 18 : 24,
     },
     brandEyebrow: {
       color: colors.muted,
-      fontSize: 10,
+      fontSize: isAndroidTv ? 11 : 10,
       letterSpacing: 2,
       fontWeight: "700",
     },
     brand: {
       color: colors.ink,
-      fontSize: 32,
+      fontSize: isAndroidTv ? 34 : 32,
       fontWeight: "800",
       letterSpacing: -1.5,
     },
     addButton: {
-      minHeight: 44,
+      minHeight: isAndroidTv ? 48 : 44,
       justifyContent: "center",
-      paddingHorizontal: 18,
+      paddingHorizontal: isAndroidTv ? 20 : 18,
       borderRadius: 12,
       backgroundColor: colors.accent,
     },
-    addButtonText: { color: colors.bg, fontWeight: "800", fontSize: 14 },
+    addButtonText: {
+      color: colors.bg,
+      fontWeight: "800",
+      fontSize: isAndroidTv ? 15 : 14,
+    },
     headerActions: {
       flexDirection: "row",
       flexWrap: "wrap",
       alignItems: "center",
-      gap: 9,
+      gap: isAndroidTv ? 12 : 9,
     },
     layout: { flexDirection: "row", alignItems: "flex-start", gap: 20 },
     layoutCompact: { flexDirection: "column", alignItems: "stretch" },
@@ -4687,13 +5086,13 @@ function createStyles(colors: IPTVColors) {
       flexDirection: "row",
       alignItems: "center",
       flexWrap: "wrap",
-      gap: 7,
+      gap: isAndroidTv ? 10 : 7,
     },
     controlButton: {
-      minHeight: 36,
+      minHeight: isAndroidTv ? 46 : 36,
       alignItems: "center",
       justifyContent: "center",
-      paddingHorizontal: 10,
+      paddingHorizontal: isAndroidTv ? 14 : 10,
       borderRadius: 8,
       borderWidth: 1,
       borderColor: colors.line,
@@ -4706,12 +5105,12 @@ function createStyles(colors: IPTVColors) {
     },
     controlButtonText: {
       color: colors.ink,
-      fontSize: 12,
+      fontSize: isAndroidTv ? 14 : 12,
       fontWeight: "700",
     },
     primaryControlButton: {
-      width: 38,
-      height: 36,
+      width: isAndroidTv ? 48 : 38,
+      height: isAndroidTv ? 46 : 36,
       alignItems: "center",
       justifyContent: "center",
       borderRadius: 8,
@@ -4719,7 +5118,7 @@ function createStyles(colors: IPTVColors) {
     },
     primaryControlText: {
       color: colors.bg,
-      fontSize: 15,
+      fontSize: isAndroidTv ? 16 : 15,
       fontWeight: "800",
     },
     playbackTime: {
@@ -4916,20 +5315,20 @@ function createStyles(colors: IPTVColors) {
       marginRight: 8,
       marginTop: -4,
     },
-    searchInput: { flex: 1, color: colors.ink, fontSize: 14 },
+    searchInput: { flex: 1, color: colors.ink, fontSize: isAndroidTv ? 16 : 14 },
     channelTools: {
       flexDirection: "row",
       flexWrap: "wrap",
-      gap: 8,
+      gap: isAndroidTv ? 10 : 8,
       marginTop: 9,
     },
     channelToolButton: {
       flexGrow: 1,
-      flexBasis: 100,
-      minWidth: 88,
-      minHeight: 52,
+      flexBasis: isAndroidTv ? 120 : 100,
+      minWidth: isAndroidTv ? 104 : 88,
+      minHeight: isAndroidTv ? 58 : 52,
       justifyContent: "center",
-      paddingHorizontal: 10,
+      paddingHorizontal: isAndroidTv ? 12 : 10,
       paddingVertical: 7,
       borderRadius: 10,
       borderWidth: 1,
@@ -4942,18 +5341,18 @@ function createStyles(colors: IPTVColors) {
     },
     channelToolLabel: {
       color: colors.subtle,
-      fontSize: 8,
+      fontSize: isAndroidTv ? 10 : 8,
       fontWeight: "800",
       letterSpacing: 0.8,
     },
     channelToolValue: {
       color: colors.ink,
-      fontSize: 11,
+      fontSize: isAndroidTv ? 13 : 11,
       fontWeight: "700",
       marginTop: 4,
     },
-    favoriteListViewport: { maxHeight: 280 },
-    channelListViewport: { maxHeight: 520 },
+    favoriteListViewport: { maxHeight: isAndroidTv ? 320 : 280 },
+    channelListViewport: { maxHeight: isAndroidTv ? 620 : 520 },
     channelList: { paddingTop: 10 },
     favoriteEmpty: {
       color: colors.muted,
@@ -4962,10 +5361,10 @@ function createStyles(colors: IPTVColors) {
       paddingVertical: 8,
     },
     channelRow: {
-      minHeight: 65,
+      minHeight: isAndroidTv ? 74 : 65,
       flexDirection: "row",
       alignItems: "center",
-      marginBottom: 5,
+      marginBottom: isAndroidTv ? 8 : 5,
       borderRadius: 11,
       borderWidth: 1,
       borderColor: "transparent",
@@ -4973,7 +5372,7 @@ function createStyles(colors: IPTVColors) {
     channelRowMain: {
       flex: 1,
       minWidth: 0,
-      minHeight: 63,
+      minHeight: isAndroidTv ? 72 : 63,
       flexDirection: "row",
       alignItems: "center",
       paddingLeft: 12,
@@ -4985,8 +5384,8 @@ function createStyles(colors: IPTVColors) {
       borderColor: colors.accentBorder,
     },
     favoriteButton: {
-      width: 44,
-      minHeight: 54,
+      width: isAndroidTv ? 50 : 44,
+      minHeight: isAndroidTv ? 62 : 54,
       alignItems: "center",
       justifyContent: "center",
       borderRadius: 10,
@@ -4997,18 +5396,30 @@ function createStyles(colors: IPTVColors) {
       lineHeight: 30,
     },
     channelIndex: {
-      width: 36,
-      height: 36,
+      width: isAndroidTv ? 42 : 36,
+      height: isAndroidTv ? 42 : 36,
       alignItems: "center",
       justifyContent: "center",
       borderRadius: 9,
       backgroundColor: colors.panelRaised,
       marginRight: 12,
     },
-    channelIndexText: { color: colors.muted, fontSize: 11, fontWeight: "700" },
+    channelIndexText: {
+      color: colors.muted,
+      fontSize: isAndroidTv ? 13 : 11,
+      fontWeight: "700",
+    },
     channelInfo: { flex: 1, minWidth: 0 },
-    channelName: { color: colors.ink, fontSize: 14, fontWeight: "600" },
-    channelMeta: { color: colors.muted, fontSize: 11, marginTop: 4 },
+    channelName: {
+      color: colors.ink,
+      fontSize: isAndroidTv ? 16 : 14,
+      fontWeight: "600",
+    },
+    channelMeta: {
+      color: colors.muted,
+      fontSize: isAndroidTv ? 13 : 11,
+      marginTop: 4,
+    },
     channelErrorMeta: { color: colors.danger },
     playingLabel: {
       color: colors.accent,
@@ -5035,8 +5446,8 @@ function createStyles(colors: IPTVColors) {
     },
     listEmptyTitle: { color: colors.ink, fontWeight: "700", fontSize: 15 },
     sidebar: {
-      width: 292,
-      padding: 18,
+      width: isAndroidTv ? 340 : 292,
+      padding: isAndroidTv ? 20 : 18,
       borderRadius: 16,
       borderWidth: 1,
       borderColor: colors.line,
@@ -5370,9 +5781,9 @@ function createStyles(colors: IPTVColors) {
       textAlign: "center",
     },
     headerSecondaryButton: {
-      minHeight: 44,
+      minHeight: isAndroidTv ? 48 : 44,
       justifyContent: "center",
-      paddingHorizontal: 13,
+      paddingHorizontal: isAndroidTv ? 16 : 13,
       borderRadius: 12,
       borderWidth: 1,
       borderColor: colors.line,
@@ -5381,7 +5792,7 @@ function createStyles(colors: IPTVColors) {
     headerSecondaryButtonText: {
       color: colors.ink,
       fontWeight: "700",
-      fontSize: 12,
+      fontSize: isAndroidTv ? 14 : 12,
     },
     favoriteReorderGroup: {
       flexDirection: "row",
@@ -5580,6 +5991,99 @@ function createStyles(colors: IPTVColors) {
       fontSize: 15,
       lineHeight: 17,
       fontWeight: "700",
+    },
+    epgOverlayFullscreen: {
+      top: 18,
+      left: 24,
+      right: 24,
+      bottom: undefined,
+    },
+    tvHudBar: {
+      position: "absolute",
+      left: 16,
+      right: 16,
+      bottom: 16,
+      borderRadius: 14,
+      backgroundColor: "rgba(10, 12, 14, 0.88)",
+      borderWidth: 1,
+      borderColor: colors.line,
+      padding: isAndroidTv ? 16 : 12,
+      gap: 10,
+    },
+    tvHudHeader: {
+      flexDirection: "row",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: 12,
+    },
+    tvHudInfo: {
+      flex: 1,
+      minWidth: 0,
+    },
+    tvHudTitle: {
+      color: "#FFFFFF",
+      fontSize: isAndroidTv ? 18 : 15,
+      fontWeight: "800",
+    },
+    tvHudSub: {
+      color: "#D5D9CE",
+      fontSize: isAndroidTv ? 13 : 11,
+      fontWeight: "600",
+      marginTop: 2,
+    },
+    tvHudVolumeBadge: {
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.accentBorder,
+      backgroundColor: colors.accentDark,
+      paddingHorizontal: 10,
+      paddingVertical: 5,
+    },
+    tvHudVolumeText: {
+      color: colors.accent,
+      fontSize: isAndroidTv ? 13 : 11,
+      fontWeight: "800",
+    },
+    tvHudActions: {
+      flexDirection: "row",
+      flexWrap: "wrap",
+      alignItems: "center",
+      gap: isAndroidTv ? 10 : 8,
+    },
+    tvHudPrimaryButton: {
+      minHeight: isAndroidTv ? 46 : 38,
+      paddingHorizontal: isAndroidTv ? 16 : 12,
+      borderRadius: 8,
+      alignItems: "center",
+      justifyContent: "center",
+      backgroundColor: colors.accent,
+    },
+    tvHudButton: {
+      minHeight: isAndroidTv ? 46 : 38,
+      paddingHorizontal: isAndroidTv ? 14 : 10,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: colors.panelRaised,
+      alignItems: "center",
+      justifyContent: "center",
+    },
+    tvHudCollapsedRow: {
+      position: "absolute",
+      right: 18,
+      bottom: 18,
+      flexDirection: "row",
+      gap: 10,
+    },
+    tvHudPill: {
+      minHeight: isAndroidTv ? 44 : 36,
+      paddingHorizontal: 14,
+      borderRadius: 999,
+      borderWidth: 1,
+      borderColor: colors.line,
+      backgroundColor: "rgba(10, 12, 14, 0.84)",
+      alignItems: "center",
+      justifyContent: "center",
     },
   });
 }

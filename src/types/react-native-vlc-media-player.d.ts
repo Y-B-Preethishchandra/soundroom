@@ -17,6 +17,8 @@ declare module "react-native-vlc-media-player" {
     autoplay: boolean;
     resizeMode?: "contain" | "cover" | "fill";
     audioTrack?: number;
+    muted?: boolean;
+    volume?: number;
     onError: () => void;
     onLoad: (info?: VlcLoadEvent) => void;
     onBuffering: () => void;

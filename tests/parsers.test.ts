@@ -4,8 +4,8 @@ import { gzipSync } from "node:zlib";
 import {
   deriveChannelView,
   filterAndSortChannels,
-  fuzzyChannelNameMatch,
   getChannelMetadataOptions,
+  matchesChannelQuery,
 } from "../src/channelFilters";
 import {
   findGuideChannelMatches,
@@ -124,9 +124,10 @@ test("channels with the same name from different playlists are kept", () => {
   );
 });
 
-test("IPTV channel search matches typos, accents, and multiple name words", () => {
-  assert.equal(fuzzyChannelNameMatch("Éspn News HD", "esnp newz"), true);
-  assert.equal(fuzzyChannelNameMatch("Éspn News HD", "weather"), false);
+test("IPTV channel search matches normalized text, accents, and multiple name words without fuzzy typos", () => {
+  assert.equal(matchesChannelQuery("Éspn News HD", "espn hd"), true);
+  assert.equal(matchesChannelQuery("Éspn News HD", "esnp newz"), false);
+  assert.equal(matchesChannelQuery("Éspn News HD", "weather"), false);
 });
 
 test("IPTV channel filters match metadata and sort names both ways", () => {

@@ -197,6 +197,9 @@ export default function IPTVCastControls({
 
     const candidates = buildCastCandidates(streamUrl, streamUrls);
     if (candidates.length === 0) {
+      if (loadedStreamRef.current || confirmedCastingRef.current) {
+        void client.stop().catch(() => undefined);
+      }
       loadedStreamRef.current = null;
       setCastingState(false);
       onErrorRef.current("Chromecast supports HTTP and HTTPS streams only.");

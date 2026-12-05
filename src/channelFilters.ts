@@ -3,14 +3,24 @@ import type { Channel } from "./playlist";
 export type ChannelSortOrder = "asc" | "desc";
 export type ChannelMetadataField = "country" | "language" | "group";
 
+const NON_ASCII_RE = /[^\x00-\x7f]/;
+const COMBINING_MARKS_RE = /[\u0300-\u036f]/g;
+const NON_ALNUM_RE = /[^\p{L}\p{N}]+/gu;
+const METADATA_SPLIT_RE = /[,;|/]/;
+
+const CHANNEL_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
+
 export function normalizeChannelFilterText(value: string): string {
-  return value
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const folded = NON_ASCII_RE.test(value)
+    ? value.normalize("NFKD").replace(COMBINING_MARKS_RE, "")
+    : value;
+  return folded
     .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim()
-    .replace(/\s+/g, " ");
+    .replace(NON_ALNUM_RE, " ")
+    .trim();
 }
 
 const normalizeText = normalizeChannelFilterText;
@@ -109,111 +119,107 @@ function canonicalMetadataKey(field: ChannelMetadataField, value: string): strin
   return normalized;
 }
 
-function metadataValues(value: string | undefined): string[] {
-  return value?.split(/[,;|/]/).map((part) => part.trim()).filter(Boolean) ??
-    [];
-}
+function buildMetadataEntries(
+  field: ChannelMetadataField,
+  value: string | undefined,
+): { entries: { key: string; label: string }[]; keySet: Set<string> } {
+  const entries: { key: string; label: string }[] = [];
+  const keySet = new Set<string>();
+  if (!value) return { entries, keySet };
 
-function isWithinEditDistance(
-  left: string,
-  right: string,
-  maximumDistance: number,
-): boolean {
-  if (Math.abs(left.length - right.length) > maximumDistance) return false;
-
-  let previousPrevious: number[] | undefined;
-  let previous = Array.from(
-    { length: right.length + 1 },
-    (_, index) => index,
-  );
-
-  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
-    const current = [leftIndex];
-    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
-      current[rightIndex] = Math.min(
-        previous[rightIndex] + 1,
-        current[rightIndex - 1] + 1,
-        previous[rightIndex - 1] +
-          (left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1),
-      );
-
-      if (
-        leftIndex > 1 &&
-        rightIndex > 1 &&
-        left[leftIndex - 1] === right[rightIndex - 2] &&
-        left[leftIndex - 2] === right[rightIndex - 1] &&
-        previousPrevious
-      ) {
-        current[rightIndex] = Math.min(
-          current[rightIndex],
-          previousPrevious[rightIndex - 2] + 1,
-        );
-      }
-    }
-
-    previousPrevious = previous;
-    previous = current;
+  const parts = value.split(METADATA_SPLIT_RE);
+  for (let index = 0; index < parts.length; index += 1) {
+    const label = parts[index].trim();
+    if (!label) continue;
+    const key = canonicalMetadataKey(field, label);
+    if (!key) continue;
+    entries.push({ key, label });
+    keySet.add(key);
   }
-
-  return previous[right.length] <= maximumDistance;
+  return { entries, keySet };
 }
 
-function fuzzyWordMatch(query: string, word: string): boolean {
-  if (word.includes(query)) return true;
+type PreparedChannel = {
+  normalizedName: string;
+  normalizedGroup: string;
+  searchableText: string;
+  countryEntries: { key: string; label: string }[];
+  languageEntries: { key: string; label: string }[];
+  groupEntries: { key: string; label: string }[];
+  countryKeySet: Set<string>;
+  languageKeySet: Set<string>;
+  groupKeySet: Set<string>;
+};
 
-  const maximumDistance = query.length >= 7 ? 2 : query.length >= 4 ? 1 : 0;
-  if (maximumDistance === 0 || query.length > 32) return false;
+const preparedChannelCache = new WeakMap<Channel, PreparedChannel>();
 
-  const shortestCandidate = Math.max(1, query.length - maximumDistance);
-  const longestCandidate = query.length + maximumDistance;
-  for (let start = 0; start < word.length; start += 1) {
-    for (
-      let length = shortestCandidate;
-      length <= longestCandidate && start + length <= word.length;
-      length += 1
-    ) {
-      if (
-        isWithinEditDistance(
-          query,
-          word.slice(start, start + length),
-          maximumDistance,
-        )
-      ) {
-        return true;
-      }
-    }
-  }
-  return false;
+function prepareChannel(channel: Channel): PreparedChannel {
+  const cached = preparedChannelCache.get(channel);
+  if (cached) return cached;
+
+  const normalizedName = normalizeText(channel.name);
+  const normalizedGroup = channel.group ? normalizeText(channel.group) : "";
+  const country = buildMetadataEntries("country", channel.country);
+  const language = buildMetadataEntries("language", channel.language);
+  const group = buildMetadataEntries("group", channel.group);
+
+  const prepared: PreparedChannel = {
+    normalizedName,
+    normalizedGroup,
+    searchableText: normalizedGroup
+      ? `${normalizedName} ${normalizedGroup}`
+      : normalizedName,
+    countryEntries: country.entries,
+    languageEntries: language.entries,
+    groupEntries: group.entries,
+    countryKeySet: country.keySet,
+    languageKeySet: language.keySet,
+    groupKeySet: group.keySet,
+  };
+  preparedChannelCache.set(channel, prepared);
+  return prepared;
 }
 
-export function fuzzyChannelNameMatch(name: string, query: string): boolean {
-  const normalizedName = normalizeText(name);
+export function matchesChannelQuery(name: string, query: string): boolean {
   const normalizedQuery = normalizeText(query);
   if (!normalizedQuery) return true;
+  const normalizedName = normalizeText(name);
   if (normalizedName.includes(normalizedQuery)) return true;
+  if (!normalizedQuery.includes(" ")) return false;
 
-  const nameWords = normalizedName.split(" ");
-  return normalizedQuery.split(" ").every((queryWord) =>
-    nameWords.some((nameWord) => fuzzyWordMatch(queryWord, nameWord))
-  );
+  const queryWords = normalizedQuery.split(" ");
+  for (let index = 0; index < queryWords.length; index += 1) {
+    if (!normalizedName.includes(queryWords[index])) return false;
+  }
+  return true;
+}
+
+function collectMetadataOptions(
+  channels: readonly Channel[],
+  field: ChannelMetadataField,
+): string[] {
+  const uniqueValues = new Map<string, string>();
+  for (let index = 0; index < channels.length; index += 1) {
+    const prepared = prepareChannel(channels[index]);
+    const entries =
+      field === "country"
+        ? prepared.countryEntries
+        : field === "language"
+          ? prepared.languageEntries
+          : prepared.groupEntries;
+    for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+      const { key, label } = entries[entryIndex];
+      if (!uniqueValues.has(key)) uniqueValues.set(key, label);
+    }
+  }
+  return [...uniqueValues.values()].sort(CHANNEL_COLLATOR.compare);
 }
 
 export function getChannelMetadataOptions(
   channels: Channel[],
   field: ChannelMetadataField,
 ): string[] {
-  const uniqueValues = new Map<string, string>();
-  for (const channel of channels) {
-    for (const value of metadataValues(channel[field])) {
-      const key = canonicalMetadataKey(field, value);
-      if (key && !uniqueValues.has(key)) uniqueValues.set(key, value);
-    }
-  }
-  const collator = new Intl.Collator(undefined, {
-    numeric: true,
-    sensitivity: "base",
-  });
-  return [...uniqueValues.values()].sort(collator.compare);
+  return collectMetadataOptions(channels, field);
 }
 
 export type ChannelViewFilters = {
@@ -232,54 +238,80 @@ export type ChannelView = {
   visibleChannels: Channel[];
 };
 
+function filterAndSortInternal(
+  channels: readonly Channel[],
+  filters: Omit<ChannelViewFilters, "hiddenGroups">,
+  hiddenGroupSet: ReadonlySet<string> | null,
+): Channel[] {
+  const query = normalizeText(filters.query);
+  const queryTokens = query && query.includes(" ") ? query.split(" ") : null;
+  const countryKey = filters.country
+    ? canonicalMetadataKey("country", filters.country)
+    : "";
+  const languageKey = filters.language
+    ? canonicalMetadataKey("language", filters.language)
+    : "";
+  const groupKey = filters.group
+    ? canonicalMetadataKey("group", filters.group)
+    : "";
+
+  const matched: Channel[] = [];
+  for (let index = 0; index < channels.length; index += 1) {
+    const channel = channels[index];
+    const prepared = prepareChannel(channel);
+
+    if (hiddenGroupSet && hiddenGroupSet.size > 0 && prepared.groupKeySet.size > 0) {
+      let hidden = false;
+      for (const key of prepared.groupKeySet) {
+        if (hiddenGroupSet.has(key)) {
+          hidden = true;
+          break;
+        }
+      }
+      if (hidden) continue;
+    }
+
+    if (countryKey && !prepared.countryKeySet.has(countryKey)) continue;
+    if (languageKey && !prepared.languageKeySet.has(languageKey)) continue;
+    if (groupKey && !prepared.groupKeySet.has(groupKey)) continue;
+
+    if (query) {
+      const text = prepared.searchableText;
+      if (!text.includes(query)) {
+        if (!queryTokens) continue;
+        let allTokensMatch = true;
+        for (let tokenIndex = 0; tokenIndex < queryTokens.length; tokenIndex += 1) {
+          if (!text.includes(queryTokens[tokenIndex])) {
+            allTokensMatch = false;
+            break;
+          }
+        }
+        if (!allTokensMatch) continue;
+      }
+    }
+
+    matched.push(channel);
+  }
+
+  const direction = filters.sortOrder === "asc" ? 1 : -1;
+  return matched.sort((first, second) => {
+    const nameOrder = CHANNEL_COLLATOR.compare(first.name, second.name);
+    if (nameOrder !== 0) {
+      return nameOrder * direction;
+    }
+    return first.id.localeCompare(second.id);
+  });
+}
+
 export function filterAndSortChannels(
   channels: Channel[],
   filters: ChannelViewFilters,
 ): Channel[] {
-  const query = normalizeText(filters.query);
-  const collator = new Intl.Collator(undefined, {
-    numeric: true,
-    sensitivity: "base",
-  });
-  const hiddenGroupSet = new Set(
-    (filters.hiddenGroups ?? []).map(normalizeText).filter(Boolean),
-  );
-  const matchesMetadata = (
-    field: ChannelMetadataField,
-    value: string | undefined,
-    selectedValue: string | null | undefined,
-  ) =>
-    selectedValue === undefined ||
-    selectedValue === null ||
-    metadataValues(value).some(
-      (metadataValue) =>
-        canonicalMetadataKey(field, metadataValue) ===
-          canonicalMetadataKey(field, selectedValue),
-    );
-
-  return channels
-    .filter((channel) => {
-      if (hiddenGroupSet.size > 0) {
-        const channelGroups = metadataValues(channel.group).map(normalizeText);
-        if (channelGroups.some((groupName) => hiddenGroupSet.has(groupName))) {
-          return false;
-        }
-      }
-      const matchesName = !query ||
-        fuzzyChannelNameMatch(channel.name, query) ||
-        normalizeText(channel.group ?? "").includes(query);
-      return matchesName &&
-        matchesMetadata("country", channel.country, filters.country) &&
-        matchesMetadata("language", channel.language, filters.language) &&
-        matchesMetadata("group", channel.group, filters.group);
-    })
-    .sort((first, second) => {
-      const nameOrder = collator.compare(first.name, second.name);
-      if (nameOrder !== 0) {
-        return filters.sortOrder === "asc" ? nameOrder : -nameOrder;
-      }
-      return first.id.localeCompare(second.id);
-    });
+  const hiddenGroupSet =
+    filters.hiddenGroups && filters.hiddenGroups.length > 0
+      ? new Set(filters.hiddenGroups.map(normalizeText).filter(Boolean))
+      : null;
+  return filterAndSortInternal(channels, filters, hiddenGroupSet);
 }
 
 export function deriveChannelView(
@@ -290,20 +322,32 @@ export function deriveChannelView(
   const sourceChannels = activeSourceId === "all"
     ? channels
     : channels.filter((channel) => channel.sourceId === activeSourceId);
-  const hiddenGroupSet = new Set(
-    (filters.hiddenGroups ?? []).map(normalizeText).filter(Boolean),
-  );
-  const unhiddenChannels = hiddenGroupSet.size === 0
-    ? sourceChannels
-    : sourceChannels.filter((channel) =>
-      !metadataValues(channel.group).some((part) =>
-        hiddenGroupSet.has(normalizeText(part))
-      )
-    );
+  const hiddenGroupSet =
+    filters.hiddenGroups && filters.hiddenGroups.length > 0
+      ? new Set(filters.hiddenGroups.map(normalizeText).filter(Boolean))
+      : null;
+
+  let unhiddenChannels = sourceChannels;
+  if (hiddenGroupSet && hiddenGroupSet.size > 0) {
+    unhiddenChannels = [];
+    for (let index = 0; index < sourceChannels.length; index += 1) {
+      const channel = sourceChannels[index];
+      const prepared = prepareChannel(channel);
+      let hidden = false;
+      for (const key of prepared.groupKeySet) {
+        if (hiddenGroupSet.has(key)) {
+          hidden = true;
+          break;
+        }
+      }
+      if (!hidden) unhiddenChannels.push(channel);
+    }
+  }
+
   return {
-    countryOptions: getChannelMetadataOptions(unhiddenChannels, "country"),
-    languageOptions: getChannelMetadataOptions(unhiddenChannels, "language"),
-    groupOptions: getChannelMetadataOptions(sourceChannels, "group"),
-    visibleChannels: filterAndSortChannels(sourceChannels, filters),
+    countryOptions: collectMetadataOptions(unhiddenChannels, "country"),
+    languageOptions: collectMetadataOptions(unhiddenChannels, "language"),
+    groupOptions: collectMetadataOptions(sourceChannels, "group"),
+    visibleChannels: filterAndSortInternal(unhiddenChannels, filters, null),
   };
 }

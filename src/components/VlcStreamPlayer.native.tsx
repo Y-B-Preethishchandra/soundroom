@@ -9,6 +9,8 @@ export default function VlcStreamPlayer({
   retryKey,
   resizeMode = "contain",
   selectedAudioTrackId,
+  muted,
+  volume,
   style,
   onError,
   onLoading,
@@ -67,6 +69,8 @@ export default function VlcStreamPlayer({
       autoplay={!paused}
       resizeMode={resizeMode}
       audioTrack={selectedAudioTrackId}
+      muted={muted}
+      volume={volume}
       onError={() => {
         if (loadingTimer.current) clearTimeout(loadingTimer.current);
         loadingTimer.current = null;

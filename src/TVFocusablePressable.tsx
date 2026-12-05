@@ -8,11 +8,12 @@ import {
   type ViewStyle,
 } from "react-native";
 
-const androidFocusStyle: ViewStyle = {
+const tvFocusStyle: ViewStyle = {
   borderColor: "#D7F75A",
   borderWidth: 2,
-  elevation: 6,
-  zIndex: 1,
+  elevation: 8,
+  transform: [{ scale: 1.02 }],
+  zIndex: 2,
 };
 
 export default function TVFocusablePressable({
@@ -27,9 +28,7 @@ export default function TVFocusablePressable({
     state: PressableStateCallbackType,
   ): StyleProp<ViewStyle> => [
     typeof style === "function" ? style(state) : style,
-    Platform.OS === "android" && Platform.isTV && focused
-      ? androidFocusStyle
-      : null,
+    Platform.isTV && focused ? tvFocusStyle : null,
   ];
 
   return (

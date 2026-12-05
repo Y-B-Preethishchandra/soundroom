@@ -438,7 +438,7 @@ const LISTENING_FLUSH_INTERVAL_SECONDS = 30;
 function MusicPlayer() {
   const insets = useSafeAreaInsets();
   const { width: screenWidth } = useWindowDimensions();
-  const isAndroidTv = Platform.OS === 'android' && Platform.isTV;
+  const isTvDevice = Platform.isTV;
   const playerArtworkSize = Math.min(screenWidth - 60, 340);
   const [theme, setTheme] = useState<ThemeMode>('dark');
   const [themeReady, setThemeReady] = useState(false);
@@ -541,8 +541,8 @@ function MusicPlayer() {
   const [isPlayerOpen, setIsPlayerOpen] = useState(false);
   const [reduceMotion, setReduceMotion] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
-  const [isIptvTab, setIsIptvTab] = useState(isAndroidTv);
-  const [hasVisitedIptvTab, setHasVisitedIptvTab] = useState(isAndroidTv);
+  const [isIptvTab, setIsIptvTab] = useState(isTvDevice);
+  const [hasVisitedIptvTab, setHasVisitedIptvTab] = useState(isTvDevice);
   const [iptvSettings, setIptvSettings] =
     useState<PlayerSettings>(DEFAULT_IPTV_SETTINGS);
   const [isQueueOpen, setIsQueueOpen] = useState(false);
@@ -681,6 +681,16 @@ function MusicPlayer() {
       UIManager.setLayoutAnimationEnabledExperimental?.(true);
     }
   }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android' || !isTvDevice || !isSettingsOpen) return;
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      setIsSettingsOpen(false);
+      setIsIptvTab(true);
+      return true;
+    });
+    return () => subscription.remove();
+  }, [isSettingsOpen, isTvDevice]);
 
   useEffect(() => {
     let active = true;
@@ -6765,13 +6775,25 @@ function MusicPlayer() {
         >
           <IPTVScreen
             active={isIptvTab}
-            bottomInset={(currentTrack ? 196 : 128) + insets.bottom}
+            bottomInset={
+              isTvDevice
+                ? Math.max(insets.bottom, 20)
+                : (currentTrack ? 196 : 128) + insets.bottom
+            }
             settings={iptvSettings}
             onSettingsChange={updateIptvSettings}
             theme={theme}
             sleepTimerRemainingMinutes={sleepTimerRemainingMinutes}
             sleepTimerPauseVersion={iptvSleepPauseVersion}
             onOpenSleepTimer={() => setIsSleepTimerOpen(true)}
+            onOpenSettings={
+              isTvDevice
+                ? () => {
+                    setIsIptvTab(false);
+                    setIsSettingsOpen(true);
+                  }
+                : undefined
+            }
             onActivateTab={() => {
               setIsIptvTab(true);
               setIsSettingsOpen(false);
@@ -6779,35 +6801,46 @@ function MusicPlayer() {
           />
         </View>
       )}
-      <BlurTargetView
-        ref={libraryBlurTarget}
-        style={[
-          styles.libraryBlurTarget,
-          isIptvTab && styles.hiddenTab,
-        ]}
-      >
+      {(!isTvDevice || isSettingsOpen) && (
+        <BlurTargetView
+          ref={libraryBlurTarget}
+          style={[
+            styles.libraryBlurTarget,
+            isIptvTab && styles.hiddenTab,
+          ]}
+        >
         {isSettingsOpen ? (
           <ScrollView
             contentContainerStyle={[
               styles.settingsContent,
-              { paddingBottom: (currentTrack ? 196 : 128) + insets.bottom },
+              {
+                paddingBottom: isTvDevice
+                  ? Math.max(insets.bottom, 24)
+                  : (currentTrack ? 196 : 128) + insets.bottom,
+              },
             ]}
             showsVerticalScrollIndicator={false}
           >
             <View
               style={[
                 styles.topBar,
-                Platform.OS === 'ios' && styles.settingsTopBar,
+                (Platform.OS === 'ios' || isTvDevice) && styles.settingsTopBar,
               ]}
             >
-              {Platform.OS === 'ios' && (
+              {(Platform.OS === 'ios' || isTvDevice) && (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel="Back to library"
-                  onPress={() => setIsSettingsOpen(false)}
+                  accessibilityLabel={isTvDevice ? 'Back to IPTV' : 'Back to library'}
+                  hasTVPreferredFocus={isTvDevice}
+                  onPress={() => {
+                    setIsSettingsOpen(false);
+                    if (isTvDevice) setIsIptvTab(true);
+                  }}
                   style={styles.screenBackButton}
                 >
-                  <Text style={styles.screenBackText}>‹ BACK</Text>
+                  <Text style={styles.screenBackText}>
+                    {isTvDevice ? '‹ BACK TO IPTV' : '‹ BACK'}
+                  </Text>
                 </Pressable>
               )}
               <View style={styles.brandLockup}>
@@ -7633,7 +7666,9 @@ function MusicPlayer() {
           />
         )}
       </BlurTargetView>
+      )}
 
+      {!isTvDevice && (
       <BottomDock
         bottomInset={insets.bottom}
         currentTrack={currentTrack}
@@ -7729,6 +7764,7 @@ function MusicPlayer() {
           setIsBrowseMenuOpen((isOpen) => isIptvTab ? false : !isOpen);
         }}
       />
+      )}
 
       <NowPlayingSheet
         visible={isPlayerOpen}
